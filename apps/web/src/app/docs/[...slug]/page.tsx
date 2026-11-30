@@ -2,6 +2,7 @@ import React from "react"
 import type { Metadata } from "next"
 import { notFound } from "next/navigation.js"
 import { DocsBrochureView } from "../../../components/docs/DocsBrochureView.js"
+import { DocsBoundaryLayerView } from "../../../components/docs/DocsBoundaryLayerView.js"
 import { DocsDatasheetView } from "../../../components/docs/DocsDatasheetView.js"
 import { DocsFastStartView } from "../../../components/docs/DocsFastStartView.js"
 import { DocsIsrProgramView } from "../../../components/docs/DocsIsrProgramView.js"
@@ -211,6 +212,9 @@ export default async function DocDetailPage({
       break
     case "isr-program":
       content = <DocsIsrProgramView />
+      break
+    case "boundary-layer":
+      content = <DocsBoundaryLayerView />
       break
     default:
       notFound()

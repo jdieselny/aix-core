@@ -72,10 +72,11 @@ class WebDocsContractTests(unittest.TestCase):
             "brochure",
             "man-pages",
             "release-notes",
+            "boundary-layer",
             "isr-program",
         ]
         self.assertEqual(payload["slugs"], expected_slugs)
-        self.assertEqual(len(payload["sections"]), 7)
+        self.assertEqual(len(payload["sections"]), 8)
 
     def test_doc_views_render_semantic_content(self) -> None:
         payload = self.lib_json(
@@ -90,6 +91,7 @@ class WebDocsContractTests(unittest.TestCase):
             import { DocsManPagesView } from './dist/components/docs/DocsManPagesView.js'
             import { DocsReleaseNotesView } from './dist/components/docs/DocsReleaseNotesView.js'
             import { DocsIsrProgramView } from './dist/components/docs/DocsIsrProgramView.js'
+            import { DocsBoundaryLayerView } from './dist/components/docs/DocsBoundaryLayerView.js'
 
             process.stdout.write(JSON.stringify({
               home: renderToStaticMarkup(createElement(DocsHomeView)),
@@ -100,6 +102,7 @@ class WebDocsContractTests(unittest.TestCase):
               manPages: renderToStaticMarkup(createElement(DocsManPagesView)),
               releaseNotes: renderToStaticMarkup(createElement(DocsReleaseNotesView)),
               isrProgram: renderToStaticMarkup(createElement(DocsIsrProgramView)),
+              boundaryLayer: renderToStaticMarkup(createElement(DocsBoundaryLayerView)),
             }))
             """
         )
@@ -158,6 +161,20 @@ class WebDocsContractTests(unittest.TestCase):
         self.assertIn("jdieselny.com", isr)
         self.assertIn("Free App with Seeds", isr)
         self.assertIn("10% Cash ($49.90 / A:iG unit)", isr)
+
+        # 9. Boundary Layer applied note (AN-002)
+        note = payload["boundaryLayer"]
+        self.assertIn("The Boundary Layer Problem", note)
+        self.assertIn("APPLIED NOTE // AN-002", note)
+        self.assertIn("boundary layer", note)
+        self.assertIn("dew point", note)
+        self.assertIn("time-in-band", note)
+        self.assertIn("Fail-high on supply, fail-off on exhaust", note)
+        self.assertIn("Carroll", note)
+        self.assertIn("10.1094/PHYTO.2003.93.9.1137", note)
+        self.assertIn("What we have not established", note)
+        # The note must not overclaim a trial result it does not have.
+        self.assertNotIn("proven to eliminate", note.lower())
 
         # Assert no tracking scripts in any doc view
         for key, html in payload.items():

@@ -45,6 +45,12 @@ export const DOC_SECTIONS: readonly DocSection[] = [
     summary: "Changelog and version history for A:iG Edge OS, CSI microwave presence assist, and patch notes.",
   },
   {
+    slug: "boundary-layer",
+    title: "The Boundary Layer Problem (AN-002)",
+    category: "APPLIED RESEARCH",
+    summary: "Why the day-to-night transition, not average VPD, decides powdery mildew outcomes in sealed, filtered grow spaces. Leaf microclimate, time-in-band exposure, and pressure as one control.",
+  },
+  {
     slug: "isr-program",
     title: "ISR Program (Seeds & Hardware)",
     category: "PARTNERSHIPS",
