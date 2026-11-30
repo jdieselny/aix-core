@@ -1,41 +1,31 @@
 #!/usr/bin/env python3
 """scripts/agentproto_lora_idempotent_demo.py
 
-Standalone Cleanroom Reference Implementation & Verification Harness for:
-  draft-kintzele-agentproto-lora-idempotent-mailbox-00 (rev -01 updates per Dr. Iman Schrock review)
+Reference harness for draft-kintzele-agentproto-lora-idempotent-mailbox-01.
 
-Air-Gapped Lost-Receipt Retransmission & Crash-Safe Pre-Execution Claim Proof
-over 915 MHz LoRa (<=200-Byte MTU) for IETF `agentproto`.
+Air-gapped lost-receipt retransmission and ownership-fenced pre-execution
+claims over 915 MHz LoRa (<=200-byte MTU) for the IETF agentproto Working Group.
 
-Self-contained (requires only Python 3.10+ stdlib + `cryptography`).
-Implements:
-1. Two-phase durable pre-execution ledger (`IN_FLIGHT` -> `COMPLETED` / `OUTCOME_UNKNOWN`):
-   - Claims the operation durably (`O_CREAT | O_EXCL` + `fsync`) BEFORE invoking `handler()`.
-   - If the gateway crashes/restarts while a claim is `IN_FLIGHT`, a retry NEVER re-runs
-     `handler()`. It either reconciles via a read-only `reconcile_fn()` or reports
-     `OUTCOME_UNKNOWN` (`status_code=3`) and leaves the device untouched.
-2. Distinct Gateway Mailbox Receipt format (`MBX-RECEIPT-v1` / binary wire magic `MB1`),
-   avoiding namespace collision with EMILIA's `EP-RECEIPT-v1` envelope.
-3. Exact 189-byte wire framing (`16B` outer `InterMeshFrame` header + `173B` inner signed
-   `MB1` receipt payload for a 64-byte result string):
-   - Inner `173B` signed `MB1` payload is byte-identical on retry.
-   - Outer `16B` `InterMeshFrame.seq_id` increments per over-the-air transport packet.
-4. RFC 8032 §8.8 Ed25519 small-order torsion point & S < L malleability rejection.
+Python 3.10+ stdlib + `cryptography` only.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
 from dataclasses import dataclass
 from enum import IntFlag
 import hashlib
 import json
 import os
 from pathlib import Path
+import socket
 import struct
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Mapping
 
@@ -51,8 +41,56 @@ MAX_PAYLOAD_BYTES = MTU_MAX_BYTES - HEADER_SIZE_BYTES  # 184 bytes
 RECEIPT_SCHEMA_VERSION = "MBX-RECEIPT-v1"
 COMPACT_WIRE_MAGIC = b"MB1"
 STATUS_EXECUTED_ONCE = 1
-STATUS_REFUSED = 2
+STATUS_REFUSED = 2  # RESERVED. Defined, never emitted.
 STATUS_OUTCOME_UNKNOWN = 3
+STATUS_IN_PROGRESS = 4
+STATUS_EFFECT_UNCONFIRMED = 5
+STATUS_OWNER_LIVENESS_UNDETERMINED = 6
+
+RETRY_SAFE_STATUSES = frozenset({STATUS_REFUSED})
+
+UNESTABLISHED_OWNER_LIVENESS = "owner_liveness"
+UNESTABLISHED_DEVICE_STATE = "device_state"
+UNESTABLISHED_OUTCOME = "outcome"
+UNESTABLISHED_RECEIPT_RETAINED = "receipt_retained"
+UNESTABLISHED_RECONCILIATION = "reconciliation"
+UNESTABLISHED_VOCABULARY = (
+    UNESTABLISHED_OWNER_LIVENESS,
+    UNESTABLISHED_DEVICE_STATE,
+    UNESTABLISHED_OUTCOME,
+    UNESTABLISHED_RECEIPT_RETAINED,
+    UNESTABLISHED_RECONCILIATION,
+)
+
+RESULT_TEXT_IN_PROGRESS = ""
+RESULT_TEXT_OUTCOME_UNKNOWN = "indeterminate"
+RESULT_TEXT_EFFECT_UNCONFIRMED = "effect unconfirmed"
+RESULT_TEXT_OWNER_LIVENESS_UNDETERMINED = "owner liveness undetermined"
+
+POLICY_ACCEPTED_EXECUTED_ONCE = "ACCEPTED_EXECUTED_ONCE"
+POLICY_RECONCILED_AFTER_RESTART = "RECONCILED_AFTER_RESTART"
+POLICY_OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
+POLICY_IN_PROGRESS = "IN_PROGRESS"
+POLICY_EFFECT_UNCONFIRMED = "EFFECT_UNCONFIRMED"
+POLICY_OWNER_LIVENESS_UNDETERMINED = "OWNER_LIVENESS_UNDETERMINED"
+
+TERMINAL_LEDGER_STATES = frozenset(
+    {
+        "COMPLETED",
+        "OUTCOME_UNKNOWN",
+        "EFFECT_UNCONFIRMED",
+        "OWNER_LIVENESS_UNDETERMINED",
+    }
+)
+
+LIVENESS_LIVE = "live"
+LIVENESS_DEAD = "dead"
+LIVENESS_UNDETERMINED = "undetermined"
+LIVENESS_VERDICTS = frozenset({LIVENESS_LIVE, LIVENESS_DEAD, LIVENESS_UNDETERMINED})
+
+CLAIM_AND_DIE_EXIT_CODE = 86
+GARDEN_RESULT_TEXT = "Garden: Night Tent 68F VPD 1.05 | Fan A1=ON Flood A7=09:00,17:00"
+FIXED_DEMO_EPOCH = 1795453200
 
 CANONICAL_SEPARATORS = (",", ":")
 
@@ -197,6 +235,210 @@ def nonce_digest(nonce: str) -> str:
     if not isinstance(nonce, str) or not nonce.strip():
         raise ValueError("nonce must be a non-empty string")
     return hashlib.sha256(nonce.encode("utf-8")).hexdigest()
+
+
+def parse_linux_proc_stat_start_ticks(stat_text: str) -> int:
+    """Field 22 of /proc/<pid>/stat. The comm field is parsed from the last ')'."""
+    right = stat_text.rfind(")")
+    if right < 0:
+        raise ValueError("unparseable stat comm")
+    fields = stat_text[right + 1 :].split()
+    if len(fields) < 20:
+        raise ValueError("unparseable stat fields")
+    return int(fields[19])
+
+
+def _linux_proc_state(stat_text: str) -> str:
+    right = stat_text.rfind(")")
+    if right < 0:
+        raise ValueError("unparseable stat comm")
+    fields = stat_text[right + 1 :].split()
+    if not fields:
+        raise ValueError("unparseable stat fields")
+    return fields[0]
+
+
+def _read_boot_id() -> str | None:
+    try:
+        if os.name == "nt":
+            return _windows_boot_id()
+        text = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+        return text or None
+    except Exception:
+        return None
+
+
+def _windows_boot_id() -> str:
+    ntdll = ctypes.WinDLL("ntdll")
+    ntdll.NtQuerySystemInformation.argtypes = [
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong),
+    ]
+    ntdll.NtQuerySystemInformation.restype = ctypes.c_long
+    # SystemTimeOfDayInformation rejects a buffer larger than the OS structure.
+    buf = ctypes.create_string_buffer(48)
+    retlen = ctypes.c_ulong(0)
+    status = ntdll.NtQuerySystemInformation(3, buf, 48, ctypes.byref(retlen))
+    if status != 0:
+        raise OSError(f"boot identifier unavailable ({status})")
+    boot = int.from_bytes(buf.raw[:8], "little", signed=True)
+    if boot == 0:
+        raise OSError("boot identifier unavailable")
+    return f"win-boot-{boot}"
+
+
+def _inspect_pid(pid: int) -> tuple[str, int | None]:
+    try:
+        if os.name == "nt":
+            return _inspect_pid_windows(pid)
+        return _inspect_pid_posix(pid)
+    except Exception:
+        return LIVENESS_UNDETERMINED, None
+
+
+def _inspect_pid_posix(pid: int) -> tuple[str, int | None]:
+    stat_path = Path(f"/proc/{pid}/stat")
+    try:
+        text = stat_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return LIVENESS_DEAD, None
+    except OSError:
+        return LIVENESS_UNDETERMINED, None
+    try:
+        state = _linux_proc_state(text)
+        if state in ("Z", "X"):
+            return LIVENESS_DEAD, None
+        return LIVENESS_LIVE, parse_linux_proc_stat_start_ticks(text)
+    except (ValueError, OSError):
+        return LIVENESS_UNDETERMINED, None
+
+
+def _inspect_pid_windows(pid: int) -> tuple[str, int | None]:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    kernel32.GetProcessTimes.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_ulonglong),
+        ctypes.POINTER(ctypes.c_ulonglong),
+        ctypes.POINTER(ctypes.c_ulonglong),
+        ctypes.POINTER(ctypes.c_ulonglong),
+    ]
+    kernel32.GetProcessTimes.restype = ctypes.c_int
+    kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+    kernel32.GetExitCodeProcess.restype = ctypes.c_int
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+
+    process_query = 0x1000
+    still_active = 259
+    handle = kernel32.OpenProcess(process_query, 0, pid)
+    close_handle = True
+    if not handle:
+        err = ctypes.get_last_error()
+        if err == 87:
+            return LIVENESS_DEAD, None
+        if pid == os.getpid():
+            handle = kernel32.GetCurrentProcess()
+            close_handle = False
+        else:
+            return LIVENESS_UNDETERMINED, None
+    try:
+        exit_code = ctypes.c_ulong()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            return LIVENESS_UNDETERMINED, None
+        if int(exit_code.value) != still_active:
+            return LIVENESS_DEAD, None
+        creation = ctypes.c_ulonglong()
+        exit_t = ctypes.c_ulonglong()
+        kernel_t = ctypes.c_ulonglong()
+        user_t = ctypes.c_ulonglong()
+        if not kernel32.GetProcessTimes(
+            handle,
+            ctypes.byref(creation),
+            ctypes.byref(exit_t),
+            ctypes.byref(kernel_t),
+            ctypes.byref(user_t),
+        ):
+            return LIVENESS_UNDETERMINED, None
+        return LIVENESS_LIVE, int(creation.value)
+    finally:
+        if close_handle and handle:
+            kernel32.CloseHandle(handle)
+
+
+@dataclass(frozen=True)
+class LivenessAssessment:
+    verdict: str
+    pid_reused: bool
+
+
+def assess_owner_liveness(owner: Mapping[str, Any]) -> LivenessAssessment:
+    try:
+        if not isinstance(owner, Mapping):
+            return LivenessAssessment(LIVENESS_UNDETERMINED, False)
+        boot = _read_boot_id()
+        if not boot:
+            return LivenessAssessment(LIVENESS_UNDETERMINED, False)
+        owner_boot = owner.get("boot_id")
+        if not isinstance(owner_boot, str) or not owner_boot:
+            return LivenessAssessment(LIVENESS_UNDETERMINED, False)
+        if owner_boot != boot:
+            return LivenessAssessment(LIVENESS_DEAD, False)
+        pid = owner.get("pid")
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            return LivenessAssessment(LIVENESS_UNDETERMINED, False)
+        presence, ticks = _inspect_pid(pid)
+        if presence == LIVENESS_UNDETERMINED:
+            return LivenessAssessment(LIVENESS_UNDETERMINED, False)
+        if presence == LIVENESS_DEAD:
+            return LivenessAssessment(LIVENESS_DEAD, False)
+        owner_ticks = owner.get("start_ticks")
+        if isinstance(owner_ticks, bool) or not isinstance(owner_ticks, int):
+            return LivenessAssessment(LIVENESS_UNDETERMINED, False)
+        if ticks is None or int(ticks) != int(owner_ticks):
+            return LivenessAssessment(LIVENESS_DEAD, True)
+        return LivenessAssessment(LIVENESS_LIVE, False)
+    except Exception:
+        return LivenessAssessment(LIVENESS_UNDETERMINED, False)
+
+
+def probe_owner_liveness(owner: Mapping[str, Any]) -> str:
+    return assess_owner_liveness(owner).verdict
+
+
+def current_owner_identity(claimed_at_epoch: int) -> dict[str, Any]:
+    pid = os.getpid()
+    _presence, ticks = _inspect_pid(pid)
+    owner: dict[str, Any] = {
+        "host": socket.gethostname(),
+        "boot_id": _read_boot_id() or "",
+        "pid": pid,
+        "claimed_at_epoch": int(claimed_at_epoch),
+    }
+    owner["start_ticks"] = ticks if isinstance(ticks, int) else None
+    return owner
+
+
+def export_private_b64u(key: PrincipalKey) -> str:
+    if key.private_key is None:
+        raise ValueError("private key is required")
+    raw = key.private_key.private_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PrivateFormat.Raw,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    return b64u_encode(raw)
+
+
+def principal_from_private_b64u(agent_id: str, priv_b64u: str) -> PrincipalKey:
+    raw = b64u_decode(priv_b64u)
+    priv = ed25519.Ed25519PrivateKey.from_private_bytes(raw)
+    return PrincipalKey(agent_id=agent_id, private_key=priv, public_key=priv.public_key())
 
 
 @dataclass
@@ -344,6 +586,10 @@ def verify_receipt_offline(
     expected_nonce: str,
     expected_req_digest: str,
 ) -> dict[str, Any]:
+    if "unestablished" not in receipt or not isinstance(receipt.get("unestablished"), list):
+        raise OfflineVerificationError(
+            "MBX-RECEIPT-v1 contract error: field unestablished is required"
+        )
     if receipt.get("version") != RECEIPT_SCHEMA_VERSION:
         raise OfflineVerificationError(f"Unsupported receipt version: {receipt.get('version')}")
     sig_block = receipt.get("signature") or {}
@@ -363,6 +609,9 @@ def verify_receipt_offline(
         "issued_at": receipt["issued_at"],
         "policy_outcome": receipt["policy_outcome"],
         "result_summary": receipt["result_summary"],
+        "status_code": receipt.get("status_code"),
+        "unestablished": list(receipt["unestablished"]),
+        "retry_safe": bool(receipt.get("retry_safe")),
     }
 
 
@@ -373,10 +622,11 @@ class BridgeProcessResult:
     replayed_from_ledger: bool
     side_effect_count: int
     ledger_state: str
+    liveness_verdict: str | None = None
 
 
 class IdempotentLoRaMailboxBridge:
-    """Two-phase durable mailbox executor (`IN_FLIGHT` claim before handler -> `COMPLETED` / `OUTCOME_UNKNOWN`)."""
+    """Ownership-fenced mailbox executor. Claims IN_FLIGHT before handler()."""
 
     def __init__(
         self,
@@ -385,6 +635,7 @@ class IdempotentLoRaMailboxBridge:
         enrolled_callers: dict[str, str],
         handler: Callable[[str, dict[str, Any]], str],
         reconcile_fn: Callable[[str, dict[str, Any]], str | None] | None = None,
+        owner_liveness_fn: Callable[[Mapping[str, Any]], str] | None = None,
     ) -> None:
         self.ledger_dir = Path(ledger_dir)
         self.ledger_dir.mkdir(parents=True, exist_ok=True)
@@ -392,6 +643,7 @@ class IdempotentLoRaMailboxBridge:
         self.enrolled_callers = dict(enrolled_callers)
         self.handler = handler
         self.reconcile_fn = reconcile_fn
+        self.owner_liveness_fn = owner_liveness_fn
         self.side_effect_count = 0
 
     def _sign_and_pack_outcome(
@@ -406,6 +658,7 @@ class IdempotentLoRaMailboxBridge:
         policy_outcome: str,
         status_code: int,
         result_text: str,
+        unestablished: list[str],
     ) -> tuple[dict[str, Any], bytes]:
         issued_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(issued_epoch))
         unsigned_receipt = {
@@ -420,6 +673,9 @@ class IdempotentLoRaMailboxBridge:
             "request_digest": calc_req_digest,
             "execution_seq": exec_seq,
             "policy_outcome": policy_outcome,
+            "status_code": status_code,
+            "retry_safe": status_code in RETRY_SAFE_STATUSES,
+            "unestablished": list(unestablished),
             "result_summary": result_text,
             "result_digest": compute_digest(result_text),
         }
@@ -454,6 +710,67 @@ class IdempotentLoRaMailboxBridge:
             os.fsync(fh.fileno())
         os.replace(tmp_path, target)
 
+    def _frame(
+        self,
+        payload: bytes,
+        *,
+        src_addr: InterMeshAddress,
+        dst_addr: InterMeshAddress,
+        seq_id: int,
+    ) -> InterMeshFrame:
+        return InterMeshFrame(
+            flags=FrameFlags.ACK | FrameFlags.DATA,
+            ttl=4,
+            seq_id=seq_id,
+            origin_hash=dst_addr.origin_hash,
+            src_zone_hash=dst_addr.zone_hash,
+            dst_zone_hash=src_addr.zone_hash,
+            payload=payload,
+        )
+
+    def _liveness_verdict(self, owner: Mapping[str, Any]) -> str:
+        fn = self.owner_liveness_fn if self.owner_liveness_fn is not None else probe_owner_liveness
+        try:
+            verdict = fn(owner)
+        except Exception:
+            return LIVENESS_UNDETERMINED
+        if verdict not in LIVENESS_VERDICTS:
+            return LIVENESS_UNDETERMINED
+        return str(verdict)
+
+    def _dead_owner_outcome(
+        self,
+        action: str,
+        params: dict[str, Any],
+    ) -> tuple[str, str, int, str, list[str]]:
+        if self.reconcile_fn is None:
+            return (
+                "OUTCOME_UNKNOWN",
+                POLICY_OUTCOME_UNKNOWN,
+                STATUS_OUTCOME_UNKNOWN,
+                RESULT_TEXT_OUTCOME_UNKNOWN,
+                [UNESTABLISHED_OUTCOME],
+            )
+        try:
+            reconciled = self.reconcile_fn(action, params)
+        except Exception:
+            reconciled = None
+        if reconciled is not None:
+            return (
+                "COMPLETED",
+                POLICY_RECONCILED_AFTER_RESTART,
+                STATUS_EXECUTED_ONCE,
+                reconciled,
+                [],
+            )
+        return (
+            "EFFECT_UNCONFIRMED",
+            POLICY_EFFECT_UNCONFIRMED,
+            STATUS_EFFECT_UNCONFIRMED,
+            RESULT_TEXT_EFFECT_UNCONFIRMED,
+            [UNESTABLISHED_RECONCILIATION, UNESTABLISHED_DEVICE_STATE],
+        )
+
     def process_request(
         self,
         envelope: dict[str, Any],
@@ -461,7 +778,7 @@ class IdempotentLoRaMailboxBridge:
         src_addr: InterMeshAddress,
         dst_addr: InterMeshAddress,
         seq_id: int = 1,
-        simulate_crash_after_claim: bool = False,
+        claim_and_die: bool = False,
     ) -> BridgeProcessResult:
         caller_id = str(envelope.get("caller_id") or "")
         action = str(envelope.get("action") or "")
@@ -491,15 +808,16 @@ class IdempotentLoRaMailboxBridge:
                     f"(expected {stored.get('request_digest')[:16]}, got {calc_req_digest[:16]})"
                 )
             state = str(stored.get("state") or "COMPLETED")
-            if state in ("COMPLETED", "OUTCOME_UNKNOWN") and "receipt" in stored:
-                frame = InterMeshFrame(
-                    flags=FrameFlags.ACK | FrameFlags.DATA,
-                    ttl=4,
+            if state in TERMINAL_LEDGER_STATES:
+                if "receipt" not in stored or "compact_wire_hex" not in stored:
+                    raise OfflineVerificationError(
+                        "MBX-RECEIPT-v1 contract error: receipt_retained but the record could not be read back"
+                    )
+                frame = self._frame(
+                    bytes.fromhex(stored["compact_wire_hex"]),
+                    src_addr=src_addr,
+                    dst_addr=dst_addr,
                     seq_id=seq_id,
-                    origin_hash=dst_addr.origin_hash,
-                    src_zone_hash=dst_addr.zone_hash,
-                    dst_zone_hash=src_addr.zone_hash,
-                    payload=bytes.fromhex(stored["compact_wire_hex"]),
                 )
                 return BridgeProcessResult(
                     receipt=stored["receipt"],
@@ -509,21 +827,50 @@ class IdempotentLoRaMailboxBridge:
                     ledger_state=state,
                 )
 
-            # Orphaned IN_FLIGHT claim after gateway crash/restart:
-            # NEVER re-run handler(). Reconcile read-only or report OUTCOME_UNKNOWN and leave device alone.
+            if state != "IN_FLIGHT":
+                raise OfflineVerificationError(
+                    f"MBX-RECEIPT-v1 contract error: unrecognized ledger state {state}"
+                )
+
             claimed_seq = int(stored.get("execution_seq") or 0)
             claimed_epoch = int(stored.get("claimed_at_epoch") or int(time.time()))
-            reconciled_text = self.reconcile_fn(action, params) if self.reconcile_fn is not None else None
-            if reconciled_text is not None:
-                final_state = "COMPLETED"
-                policy_outcome = "RECONCILED_AFTER_RESTART"
-                status_code = STATUS_EXECUTED_ONCE
-                result_text = reconciled_text
+            owner = stored.get("owner") if isinstance(stored.get("owner"), dict) else {}
+            verdict = self._liveness_verdict(owner)
+
+            if verdict == LIVENESS_LIVE:
+                signed_receipt, wire_payload = self._sign_and_pack_outcome(
+                    n_digest=n_digest,
+                    calc_req_digest=calc_req_digest,
+                    caller_id=caller_id,
+                    action=action,
+                    exec_seq=claimed_seq,
+                    issued_epoch=claimed_epoch,
+                    policy_outcome=POLICY_IN_PROGRESS,
+                    status_code=STATUS_IN_PROGRESS,
+                    result_text=RESULT_TEXT_IN_PROGRESS,
+                    unestablished=[UNESTABLISHED_OUTCOME, UNESTABLISHED_DEVICE_STATE],
+                )
+                # Status 4 is non-terminal and is never written to the ledger.
+                frame = self._frame(wire_payload, src_addr=src_addr, dst_addr=dst_addr, seq_id=seq_id)
+                return BridgeProcessResult(
+                    receipt=signed_receipt,
+                    compact_wire_frame=frame,
+                    replayed_from_ledger=False,
+                    side_effect_count=self.side_effect_count,
+                    ledger_state="IN_FLIGHT",
+                    liveness_verdict=verdict,
+                )
+
+            if verdict == LIVENESS_UNDETERMINED:
+                final_state = "OWNER_LIVENESS_UNDETERMINED"
+                policy_outcome = POLICY_OWNER_LIVENESS_UNDETERMINED
+                status_code = STATUS_OWNER_LIVENESS_UNDETERMINED
+                result_text = RESULT_TEXT_OWNER_LIVENESS_UNDETERMINED
+                unestablished = [UNESTABLISHED_OWNER_LIVENESS]
             else:
-                final_state = "OUTCOME_UNKNOWN"
-                policy_outcome = "OUTCOME_UNKNOWN_LEAVE_DEVICE_ALONE"
-                status_code = STATUS_OUTCOME_UNKNOWN
-                result_text = "OUTCOME_UNKNOWN: in-flight claim after restart; device left alone"
+                final_state, policy_outcome, status_code, result_text, unestablished = self._dead_owner_outcome(
+                    action, params
+                )
 
             signed_receipt, wire_payload = self._sign_and_pack_outcome(
                 n_digest=n_digest,
@@ -535,6 +882,7 @@ class IdempotentLoRaMailboxBridge:
                 policy_outcome=policy_outcome,
                 status_code=status_code,
                 result_text=result_text,
+                unestablished=unestablished,
             )
             self._atomic_write_json(
                 rec_path,
@@ -544,30 +892,25 @@ class IdempotentLoRaMailboxBridge:
                     "request_digest": calc_req_digest,
                     "execution_seq": claimed_seq,
                     "claimed_at_epoch": claimed_epoch,
+                    "owner": owner,
                     "receipt": signed_receipt,
                     "compact_wire_hex": wire_payload.hex(),
                 },
             )
-            frame = InterMeshFrame(
-                flags=FrameFlags.ACK | FrameFlags.DATA,
-                ttl=4,
-                seq_id=seq_id,
-                origin_hash=dst_addr.origin_hash,
-                src_zone_hash=dst_addr.zone_hash,
-                dst_zone_hash=src_addr.zone_hash,
-                payload=wire_payload,
-            )
+            frame = self._frame(wire_payload, src_addr=src_addr, dst_addr=dst_addr, seq_id=seq_id)
             return BridgeProcessResult(
                 receipt=signed_receipt,
                 compact_wire_frame=frame,
                 replayed_from_ledger=True,
                 side_effect_count=self.side_effect_count,
                 ledger_state=final_state,
+                liveness_verdict=verdict,
             )
 
         # 2. PHASE 1 — Durable Pre-Execution Claim (O_CREAT | O_EXCL + fsync BEFORE calling handler)
         claimed_epoch = int(time.time())
         planned_seq = self.side_effect_count + 1
+        owner = current_owner_identity(claimed_epoch)
         in_flight_record = {
             "state": "IN_FLIGHT",
             "nonce_digest": n_digest,
@@ -576,6 +919,7 @@ class IdempotentLoRaMailboxBridge:
             "action": action,
             "execution_seq": planned_seq,
             "claimed_at_epoch": claimed_epoch,
+            "owner": owner,
         }
         fd = os.open(rec_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -584,8 +928,8 @@ class IdempotentLoRaMailboxBridge:
             fh.flush()
             os.fsync(fh.fileno())
 
-        if simulate_crash_after_claim:
-            raise RuntimeError("SIMULATED_GATEWAY_CRASH_AFTER_DURABLE_CLAIM")
+        if claim_and_die:
+            os._exit(CLAIM_AND_DIE_EXIT_CODE)
 
         # 3. PHASE 2 — Execute Handler ONCE, then Atomically Commit COMPLETED Receipt
         self.side_effect_count += 1
@@ -599,9 +943,10 @@ class IdempotentLoRaMailboxBridge:
             action=action,
             exec_seq=exec_seq,
             issued_epoch=claimed_epoch,
-            policy_outcome="ACCEPTED_EXECUTED_ONCE",
+            policy_outcome=POLICY_ACCEPTED_EXECUTED_ONCE,
             status_code=STATUS_EXECUTED_ONCE,
             result_text=result_text,
+            unestablished=[],
         )
         self._atomic_write_json(
             rec_path,
@@ -611,20 +956,13 @@ class IdempotentLoRaMailboxBridge:
                 "request_digest": calc_req_digest,
                 "execution_seq": exec_seq,
                 "claimed_at_epoch": claimed_epoch,
+                "owner": owner,
                 "receipt": signed_receipt,
                 "compact_wire_hex": wire_payload.hex(),
             },
         )
 
-        frame = InterMeshFrame(
-            flags=FrameFlags.ACK | FrameFlags.DATA,
-            ttl=4,
-            seq_id=seq_id,
-            origin_hash=dst_addr.origin_hash,
-            src_zone_hash=dst_addr.zone_hash,
-            dst_zone_hash=src_addr.zone_hash,
-            payload=wire_payload,
-        )
+        frame = self._frame(wire_payload, src_addr=src_addr, dst_addr=dst_addr, seq_id=seq_id)
         return BridgeProcessResult(
             receipt=signed_receipt,
             compact_wire_frame=frame,
@@ -635,6 +973,15 @@ class IdempotentLoRaMailboxBridge:
 
 
 def run_demo() -> dict[str, Any]:
+    real_time = time.time
+    time.time = lambda: FIXED_DEMO_EPOCH
+    try:
+        return _run_demo_body()
+    finally:
+        time.time = real_time
+
+
+def _run_demo_body() -> dict[str, Any]:
     with tempfile.TemporaryDirectory() as tmp:
         field_key = PrincipalKey.generate("agent:fieldguide-01.weedsport.ny")
         watchtower_key = PrincipalKey.generate("vessel:watchtower.weedsport.ny")
@@ -695,31 +1042,30 @@ def run_demo() -> dict[str, Any]:
             conflict_blocked = True
             conflict_err = str(exc)
 
-        # Crash between pre-execution claim and handler completion -> OUTCOME_UNKNOWN (leave device alone)
-        crash_nonce = "iman-airgap-crash-nonce-20261123-0002"
-        crash_req = sign_request_envelope(
-            field_key,
-            action="garden.flood_pump.actuate",
-            params={"duration_s": 300},
-            nonce=crash_nonce,
-            iat=1795453210,
+        live_claim = _demo_live_claim(
+            root=Path(tmp),
+            field_key=field_key,
+            watchtower_key=watchtower_key,
+            enrolled=enrolled,
+            src_addr=src_addr,
+            dst_addr=dst_addr,
         )
-        try:
-            bridge.process_request(
-                crash_req,
-                src_addr=src_addr,
-                dst_addr=dst_addr,
-                seq_id=201,
-                simulate_crash_after_claim=True,
-            )
-        except RuntimeError:
-            pass
-        crash_recovery = bridge.process_request(crash_req, src_addr=src_addr, dst_addr=dst_addr, seq_id=202)
-        crash_wire_verified = verify_compact_wire_receipt_offline(
-            crash_recovery.compact_wire_frame.payload,
-            pinned_watchtower_pub_b64u=pinned_wt_pub,
-            expected_nonce=crash_nonce,
-            expected_req_digest=crash_req["request_digest"],
+        restart = _demo_restart(
+            root=Path(tmp),
+            field_key=field_key,
+            watchtower_key=watchtower_key,
+            enrolled=enrolled,
+            src_addr=src_addr,
+            dst_addr=dst_addr,
+            pinned_wt_pub=pinned_wt_pub,
+        )
+        probe_failure = _demo_probe_failure(
+            root=Path(tmp),
+            field_key=field_key,
+            watchtower_key=watchtower_key,
+            enrolled=enrolled,
+            src_addr=src_addr,
+            dst_addr=dst_addr,
         )
 
         return {
@@ -747,21 +1093,312 @@ def run_demo() -> dict[str, Any]:
             "tx3_mutated_nonce_conflict_blocked": conflict_blocked,
             "tx3_conflict_detail": conflict_err,
             "tx3_side_effect_count_after_conflict": bridge.side_effect_count,
-            "crash_recovery_test": {
-                "ledger_state_after_restart_retry": crash_recovery.ledger_state,
-                "policy_outcome": crash_recovery.receipt["policy_outcome"],
-                "status_code": crash_wire_verified["status_code"],
-                "handler_reexecuted_after_crash": False,
-                "side_effect_count_unchanged": crash_recovery.side_effect_count == 1,
-                "verified_offline": crash_wire_verified["verified_offline"],
+            "live_claim_test": live_claim,
+            "restart_test": restart,
+            "probe_failure_test": probe_failure,
+            "byte_budget": {
+                "inner_signed_payload_bytes": len(tx2.compact_wire_frame.payload),
+                "intermesh_frame_total_bytes": len(tx2_wire_bytes),
+                "in_progress_inner_bytes": live_claim["inner_bytes"],
+                "in_progress_total_bytes": live_claim["total_bytes"],
+                "mtu_limit_bytes": MTU_MAX_BYTES,
             },
             "sample_signed_receipt": tx2.receipt,
         }
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Run IETF agentproto LoRa idempotent receipt demo (rev -01)")
-    parser.parse_args()
+def build_claim_sidecar(
+    *,
+    field_key: PrincipalKey,
+    watchtower_key: PrincipalKey,
+    envelope: dict[str, Any],
+    src_addr: str,
+    dst_addr: str,
+    seq_id: int = 1,
+) -> dict[str, Any]:
+    return {
+        "watchtower_agent_id": watchtower_key.agent_id,
+        "watchtower_private_b64u": export_private_b64u(watchtower_key),
+        "caller_id": field_key.agent_id,
+        "caller_public_b64u": b64u_encode(field_key.raw_public_bytes()),
+        "envelope": envelope,
+        "src_addr": src_addr,
+        "dst_addr": dst_addr,
+        "seq_id": seq_id,
+    }
+
+
+def spawn_claim_and_die(ledger_dir: Path, sidecar_path: Path, nonce: str) -> subprocess.CompletedProcess[str]:
+    script = str(Path(__file__).resolve())
+    return subprocess.run(
+        [
+            sys.executable,
+            script,
+            "--claim-and-die",
+            "--ledger",
+            str(ledger_dir),
+            "--sidecar",
+            str(sidecar_path),
+            "--nonce",
+            nonce,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+
+def claim_and_die_entrypoint(ledger: str, sidecar: str, nonce: str) -> None:
+    spec = json.loads(Path(sidecar).read_text(encoding="utf-8"))
+    envelope = spec["envelope"]
+    if str(envelope.get("nonce")) != nonce:
+        sys.stderr.write("nonce mismatch\n")
+        os._exit(2)
+    marker = Path(ledger) / "handler_invoked"
+
+    def handler(_action: str, _params: dict[str, Any]) -> str:
+        marker.write_text("1", encoding="utf-8")
+        return "handler-ran"
+
+    watchtower = principal_from_private_b64u(spec["watchtower_agent_id"], spec["watchtower_private_b64u"])
+    bridge = IdempotentLoRaMailboxBridge(
+        ledger_dir=Path(ledger),
+        watchtower_key=watchtower,
+        enrolled_callers={str(spec["caller_id"]): str(spec["caller_public_b64u"])},
+        handler=handler,
+    )
+    bridge.process_request(
+        envelope,
+        src_addr=InterMeshAddress.parse(spec["src_addr"]),
+        dst_addr=InterMeshAddress.parse(spec["dst_addr"]),
+        seq_id=int(spec.get("seq_id") or 1),
+        claim_and_die=True,
+    )
+    os._exit(91)
+
+
+def _require_dead_claim(ledger_dir: Path, nonce: str, child: subprocess.CompletedProcess[str]) -> dict[str, Any]:
+    if child.returncode != CLAIM_AND_DIE_EXIT_CODE:
+        raise RuntimeError(f"claim-and-die exit {child.returncode}: {child.stderr}")
+    if (ledger_dir / "handler_invoked").exists():
+        raise RuntimeError("handler ran inside the claim-and-die child")
+    stored = json.loads((ledger_dir / f"{nonce_digest(nonce)}.json").read_text(encoding="utf-8"))
+    if stored.get("state") != "IN_FLIGHT":
+        raise RuntimeError(f"child left state {stored.get('state')}")
+    return stored
+
+
+def _demo_live_claim(
+    *,
+    root: Path,
+    field_key: PrincipalKey,
+    watchtower_key: PrincipalKey,
+    enrolled: dict[str, str],
+    src_addr: InterMeshAddress,
+    dst_addr: InterMeshAddress,
+) -> dict[str, Any]:
+    live_dir = root / "live"
+    release = threading.Event()
+    entered = threading.Event()
+    calls = {"n": 0}
+
+    def handler(_action: str, _params: dict[str, Any]) -> str:
+        calls["n"] += 1
+        entered.set()
+        if not release.wait(10):
+            raise TimeoutError("live handler was not released")
+        return GARDEN_RESULT_TEXT
+
+    bridge = IdempotentLoRaMailboxBridge(
+        ledger_dir=live_dir,
+        watchtower_key=watchtower_key,
+        enrolled_callers=enrolled,
+        handler=handler,
+    )
+    nonce = "iman-airgap-live-nonce-20261128-0003"
+    req = sign_request_envelope(
+        field_key,
+        action="garden.flood_pump.actuate",
+        params={"duration_s": 300},
+        nonce=nonce,
+        iat=FIXED_DEMO_EPOCH,
+    )
+    worker_error: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            bridge.process_request(req, src_addr=src_addr, dst_addr=dst_addr, seq_id=301)
+        except BaseException as exc:
+            worker_error.append(exc)
+            entered.set()
+            release.set()
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    try:
+        if not entered.wait(10):
+            raise TimeoutError("live handler did not start")
+        if worker_error:
+            raise RuntimeError("live worker failed before the retry") from worker_error[0]
+        retry = bridge.process_request(req, src_addr=src_addr, dst_addr=dst_addr, seq_id=302)
+        stored = json.loads((live_dir / f"{nonce_digest(nonce)}.json").read_text(encoding="utf-8"))
+        terminal_written = stored.get("state") in TERMINAL_LEDGER_STATES or "receipt" in stored
+        return {
+            "status_code": retry.receipt["status_code"],
+            "policy_outcome": retry.receipt["policy_outcome"],
+            "result_len": len(retry.receipt["result_summary"].encode("utf-8")),
+            "inner_bytes": len(retry.compact_wire_frame.payload),
+            "total_bytes": len(retry.compact_wire_frame.to_bytes()),
+            "handler_invoked_twice": calls["n"] != 1,
+            "ledger_terminal_state_written": bool(terminal_written),
+        }
+    finally:
+        release.set()
+        thread.join(10)
+
+
+def _demo_restart(
+    *,
+    root: Path,
+    field_key: PrincipalKey,
+    watchtower_key: PrincipalKey,
+    enrolled: dict[str, str],
+    src_addr: InterMeshAddress,
+    dst_addr: InterMeshAddress,
+    pinned_wt_pub: str,
+) -> dict[str, Any]:
+    ledger = root / "restart"
+    ledger.mkdir()
+    nonce = "iman-airgap-restart-nonce-20261128-0002"
+    req = sign_request_envelope(
+        field_key,
+        action="garden.flood_pump.actuate",
+        params={"duration_s": 300},
+        nonce=nonce,
+        iat=FIXED_DEMO_EPOCH,
+    )
+    sidecar = ledger / "sidecar.json"
+    sidecar.write_text(
+        json.dumps(
+            build_claim_sidecar(
+                field_key=field_key,
+                watchtower_key=watchtower_key,
+                envelope=req,
+                src_addr=src_addr.full,
+                dst_addr=dst_addr.full,
+                seq_id=201,
+            )
+        ),
+        encoding="utf-8",
+    )
+    child = spawn_claim_and_die(ledger, sidecar, nonce)
+    stored = _require_dead_claim(ledger, nonce, child)
+    assessment = assess_owner_liveness(stored["owner"])
+    calls = {"n": 0}
+
+    def handler(_action: str, _params: dict[str, Any]) -> str:
+        calls["n"] += 1
+        return "should-not-run"
+
+    bridge = IdempotentLoRaMailboxBridge(
+        ledger_dir=ledger,
+        watchtower_key=watchtower_key,
+        enrolled_callers=enrolled,
+        handler=handler,
+    )
+    recovered = bridge.process_request(req, src_addr=src_addr, dst_addr=dst_addr, seq_id=202)
+    verified = verify_compact_wire_receipt_offline(
+        recovered.compact_wire_frame.payload,
+        pinned_watchtower_pub_b64u=pinned_wt_pub,
+        expected_nonce=nonce,
+        expected_req_digest=req["request_digest"],
+    )
+    return {
+        "child_exit_code": child.returncode,
+        "owner_pid_reused": assessment.pid_reused,
+        "liveness_verdict": recovered.liveness_verdict,
+        "status_code": verified["status_code"],
+        "policy_outcome": recovered.receipt["policy_outcome"],
+        "unestablished": list(recovered.receipt["unestablished"]),
+        "handler_reexecuted_after_crash": calls["n"] != 0,
+        "verified_offline": verified["verified_offline"],
+    }
+
+
+def _demo_probe_failure(
+    *,
+    root: Path,
+    field_key: PrincipalKey,
+    watchtower_key: PrincipalKey,
+    enrolled: dict[str, str],
+    src_addr: InterMeshAddress,
+    dst_addr: InterMeshAddress,
+) -> dict[str, Any]:
+    ledger = root / "probe-failure"
+    ledger.mkdir()
+    nonce = "iman-airgap-probe-nonce-20261128-0004"
+    req = sign_request_envelope(
+        field_key,
+        action="garden.flood_pump.actuate",
+        params={"duration_s": 300},
+        nonce=nonce,
+        iat=FIXED_DEMO_EPOCH,
+    )
+    sidecar = ledger / "sidecar.json"
+    sidecar.write_text(
+        json.dumps(
+            build_claim_sidecar(
+                field_key=field_key,
+                watchtower_key=watchtower_key,
+                envelope=req,
+                src_addr=src_addr.full,
+                dst_addr=dst_addr.full,
+                seq_id=401,
+            )
+        ),
+        encoding="utf-8",
+    )
+    child = spawn_claim_and_die(ledger, sidecar, nonce)
+    _require_dead_claim(ledger, nonce, child)
+    escaped = False
+
+    def raising_probe(_owner: Mapping[str, Any]) -> str:
+        raise RuntimeError("liveness probe unavailable")
+
+    bridge = IdempotentLoRaMailboxBridge(
+        ledger_dir=ledger,
+        watchtower_key=watchtower_key,
+        enrolled_callers=enrolled,
+        handler=lambda _a, _p: "should-not-run",
+        owner_liveness_fn=raising_probe,
+    )
+    try:
+        recovered = bridge.process_request(req, src_addr=src_addr, dst_addr=dst_addr, seq_id=402)
+    except Exception:
+        escaped = True
+        recovered = None
+    if recovered is None:
+        return {"status_code": None, "unestablished": [], "exception_escaped": escaped}
+    return {
+        "status_code": recovered.receipt["status_code"],
+        "unestablished": list(recovered.receipt["unestablished"]),
+        "exception_escaped": escaped,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run IETF agentproto LoRa idempotent receipt demo")
+    parser.add_argument("--claim-and-die", action="store_true")
+    parser.add_argument("--ledger")
+    parser.add_argument("--sidecar")
+    parser.add_argument("--nonce")
+    args = parser.parse_args(argv)
+    if args.claim_and_die:
+        if not args.ledger or not args.sidecar or not args.nonce:
+            sys.stderr.write("claim-and-die requires --ledger, --sidecar, and --nonce\n")
+            return 2
+        claim_and_die_entrypoint(args.ledger, args.sidecar, args.nonce)
+        return 91
     print(json.dumps(run_demo(), indent=2))
     return 0
 

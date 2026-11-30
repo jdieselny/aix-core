@@ -15,3 +15,7 @@ Full documentation, datasheets, UNIX man pages, and deployment guides:
 ## License
 
 MIT License. Copyright (c) 2026 J Diesel NY, LLC.
+
+## agentproto — LoRa idempotent mailbox
+
+`draft-kintzele-agentproto-lora-idempotent-mailbox-01` is the current wire revision. It defines a durable pre-execution claim and a signed `MBX-RECEIPT-v1` receipt so a lost LoRa acknowledgment does not run a handler twice. Run the harness with `python scripts/agentproto_lora_idempotent_demo.py`. Run the tests with `python -m pytest tests -q`. `IN_PROGRESS` is non-terminal.

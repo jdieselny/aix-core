@@ -1,30 +1,156 @@
-"""Unit tests for scripts.agentproto_lora_idempotent_demo (rev -01)."""
+"""Unit tests for scripts.agentproto_lora_idempotent_demo (wire revision -01)."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 
 from scripts.agentproto_lora_idempotent_demo import (
+    CLAIM_AND_DIE_EXIT_CODE,
+    GARDEN_RESULT_TEXT,
+    MTU_MAX_BYTES,
+    POLICY_RECONCILED_AFTER_RESTART,
+    RECEIPT_SCHEMA_VERSION,
+    STATUS_EFFECT_UNCONFIRMED,
+    STATUS_EXECUTED_ONCE,
+    STATUS_IN_PROGRESS,
+    STATUS_OUTCOME_UNKNOWN,
+    STATUS_OWNER_LIVENESS_UNDETERMINED,
+    UNESTABLISHED_DEVICE_STATE,
+    UNESTABLISHED_OUTCOME,
+    UNESTABLISHED_OWNER_LIVENESS,
+    UNESTABLISHED_RECONCILIATION,
     IdempotentLoRaMailboxBridge,
     InterMeshAddress,
-    MTU_MAX_BYTES,
     NonceConflictError,
     OfflineVerificationError,
     PrincipalKey,
-    RECEIPT_SCHEMA_VERSION,
-    STATUS_EXECUTED_ONCE,
-    STATUS_OUTCOME_UNKNOWN,
     b64u_encode,
+    build_claim_sidecar,
+    nonce_digest,
+    parse_linux_proc_stat_start_ticks,
     run_demo,
     sign_request_envelope,
+    spawn_claim_and_die,
     verify_compact_wire_receipt_offline,
     verify_receipt_offline,
 )
 
+FORBIDDEN_DEVICE_PHRASES = (
+    "device left alone",
+    "device left untouched",
+    "leaves the physical device untouched",
+    "no effect",
+    "not actuated",
+    "safe to retry",
+    "device is off",
+)
+
+
+class _Live:
+    def __init__(self, ledger: Path, handler_result: str):
+        self.ledger = ledger
+        self.field_key = PrincipalKey.generate("agent:fieldguide-01.weedsport.ny")
+        self.wt_key = PrincipalKey.generate("vessel:watchtower.weedsport.ny")
+        self.pinned = b64u_encode(self.wt_key.raw_public_bytes())
+        self.src = InterMeshAddress.parse("fieldguide.weedsport.ny")
+        self.dst = InterMeshAddress.parse("watchtower.weedsport.ny")
+        self.calls = {"n": 0}
+        self.release = threading.Event()
+        self.entered = threading.Event()
+        self.worker_error: list[BaseException] = []
+        self.nonce = "nonce-live-claim-01"
+
+        def handler(_action: str, _params: dict) -> str:
+            self.calls["n"] += 1
+            self.entered.set()
+            if not self.release.wait(10):
+                raise TimeoutError("live handler was not released")
+            return handler_result
+
+        self.bridge = IdempotentLoRaMailboxBridge(
+            ledger_dir=ledger,
+            watchtower_key=self.wt_key,
+            enrolled_callers={self.field_key.agent_id: b64u_encode(self.field_key.raw_public_bytes())},
+            handler=handler,
+        )
+        self.req = sign_request_envelope(
+            self.field_key,
+            action="garden.flood_pump.actuate",
+            params={"duration_s": 300},
+            nonce=self.nonce,
+            iat=1795453200,
+        )
+
+        def worker() -> None:
+            try:
+                self.bridge.process_request(self.req, src_addr=self.src, dst_addr=self.dst, seq_id=1)
+            except BaseException as exc:
+                self.worker_error.append(exc)
+                self.entered.set()
+
+        self.thread = threading.Thread(target=worker)
+
+    @property
+    def record_path(self) -> Path:
+        return self.ledger / f"{nonce_digest(self.nonce)}.json"
+
+    def start(self) -> None:
+        self.thread.start()
+        if not self.entered.wait(10):
+            self.release.set()
+            self.thread.join(5)
+            raise TimeoutError("live handler did not start")
+        if self.worker_error:
+            self.release.set()
+            self.thread.join(5)
+            raise self.worker_error[0]
+
+    def finish(self) -> None:
+        self.release.set()
+        self.thread.join(10)
+
 
 class TestAgentprotoLoRaIdempotent(unittest.TestCase):
+    def _parties(self):
+        field_key = PrincipalKey.generate("agent:fieldguide-01.weedsport.ny")
+        wt_key = PrincipalKey.generate("vessel:watchtower.weedsport.ny")
+        src = InterMeshAddress.parse("fieldguide.weedsport.ny")
+        dst = InterMeshAddress.parse("watchtower.weedsport.ny")
+        enrolled = {field_key.agent_id: b64u_encode(field_key.raw_public_bytes())}
+        return field_key, wt_key, src, dst, enrolled, b64u_encode(wt_key.raw_public_bytes())
+
+    def _child_claim(self, ledger: Path, field_key, wt_key, src, dst, nonce: str):
+        req = sign_request_envelope(
+            field_key,
+            action="garden.flood_pump.actuate",
+            params={"duration_s": 300},
+            nonce=nonce,
+            iat=1795453200,
+        )
+        sidecar = ledger / "sidecar.json"
+        sidecar.write_text(
+            json.dumps(
+                build_claim_sidecar(
+                    field_key=field_key,
+                    watchtower_key=wt_key,
+                    envelope=req,
+                    src_addr=src.full,
+                    dst_addr=dst.full,
+                )
+            ),
+            encoding="utf-8",
+        )
+        child = spawn_claim_and_die(ledger, sidecar, nonce)
+        self.assertEqual(child.returncode, CLAIM_AND_DIE_EXIT_CODE, child.stderr)
+        self.assertFalse((ledger / "handler_invoked").exists())
+        stored = json.loads((ledger / f"{nonce_digest(nonce)}.json").read_text(encoding="utf-8"))
+        self.assertEqual(stored["state"], "IN_FLIGHT")
+        return req, child, stored
+
     def test_lost_receipt_retransmit_and_crash_recovery_invariants(self):
         report = run_demo()
         self.assertEqual(report["receipt_format"], RECEIPT_SCHEMA_VERSION)
@@ -44,43 +170,46 @@ class TestAgentprotoLoRaIdempotent(unittest.TestCase):
         self.assertTrue(report["tx3_mutated_nonce_conflict_blocked"])
         self.assertEqual(report["tx3_side_effect_count_after_conflict"], 1)
 
-        # Crash between pre-execution claim and handler completion leaves device alone
-        cr = report["crash_recovery_test"]
-        self.assertEqual(cr["ledger_state_after_restart_retry"], "OUTCOME_UNKNOWN")
-        self.assertEqual(cr["policy_outcome"], "OUTCOME_UNKNOWN_LEAVE_DEVICE_ALONE")
-        self.assertEqual(cr["status_code"], STATUS_OUTCOME_UNKNOWN)
-        self.assertTrue(cr["side_effect_count_unchanged"])
-        self.assertTrue(cr["verified_offline"])
+        rt = report["restart_test"]
+        self.assertNotEqual(rt["child_exit_code"], 0)
+        self.assertEqual(rt["liveness_verdict"], "dead")
+        self.assertEqual(rt["status_code"], STATUS_OUTCOME_UNKNOWN)
+        self.assertIn(UNESTABLISHED_OUTCOME, rt["unestablished"])
+        self.assertFalse(rt["handler_reexecuted_after_crash"])
+        self.assertTrue(rt["verified_offline"])
+        self.assertNotIn("device left alone", json.dumps(rt).casefold())
+        pf = report["probe_failure_test"]
+        self.assertEqual(pf["status_code"], STATUS_OWNER_LIVENESS_UNDETERMINED)
+        self.assertIn(UNESTABLISHED_OWNER_LIVENESS, pf["unestablished"])
+        self.assertFalse(pf["exception_escaped"])
 
     def test_crash_after_claim_with_read_only_device_reconciliation(self):
         with tempfile.TemporaryDirectory() as tmp:
-            field_key = PrincipalKey.generate("agent:fieldguide-01.weedsport.ny")
-            wt_key = PrincipalKey.generate("vessel:watchtower.weedsport.ny")
-            pinned_pub = b64u_encode(wt_key.raw_public_bytes())
-            src = InterMeshAddress.parse("fieldguide.weedsport.ny")
-            dst = InterMeshAddress.parse("watchtower.weedsport.ny")
+            field_key, wt_key, src, dst, enrolled, pinned_pub = self._parties()
+            ledger = Path(tmp)
+            req, _child, _stored = self._child_claim(
+                ledger, field_key, wt_key, src, dst, "nonce-crash-reconcile-01"
+            )
+            calls = {"n": 0}
+
+            def handler(_action: str, _params: dict) -> str:
+                calls["n"] += 1
+                return "handler-ran"
 
             bridge = IdempotentLoRaMailboxBridge(
-                ledger_dir=Path(tmp),
+                ledger_dir=ledger,
                 watchtower_key=wt_key,
-                enrolled_callers={field_key.agent_id: b64u_encode(field_key.raw_public_bytes())},
-                handler=lambda _a, _p: "WTI A7 actuated 300s",
+                enrolled_callers=enrolled,
+                handler=handler,
                 reconcile_fn=lambda _a, _p: "Reconciled WTI A7=OFF (completed 300s run)",
             )
-            req = sign_request_envelope(
-                field_key,
-                action="garden.flood_pump.actuate",
-                params={"duration_s": 300},
-                nonce="nonce-crash-reconcile-01",
-            )
-            with self.assertRaises(RuntimeError):
-                bridge.process_request(req, src_addr=src, dst_addr=dst, seq_id=10, simulate_crash_after_claim=True)
-
-            # Retry after restart reconciles via read-only probe without calling handler()
             recovered = bridge.process_request(req, src_addr=src, dst_addr=dst, seq_id=11)
+            self.assertEqual(calls["n"], 0)
             self.assertEqual(bridge.side_effect_count, 0)
+            self.assertEqual(recovered.liveness_verdict, "dead")
             self.assertEqual(recovered.ledger_state, "COMPLETED")
-            self.assertEqual(recovered.receipt["policy_outcome"], "RECONCILED_AFTER_RESTART")
+            self.assertEqual(recovered.receipt["policy_outcome"], POLICY_RECONCILED_AFTER_RESTART)
+            self.assertEqual(recovered.receipt["unestablished"], [])
             verified = verify_compact_wire_receipt_offline(
                 recovered.compact_wire_frame.payload,
                 pinned_watchtower_pub_b64u=pinned_pub,
@@ -92,13 +221,11 @@ class TestAgentprotoLoRaIdempotent(unittest.TestCase):
 
     def test_offline_verifier_rejects_tampered_result_or_wrong_nonce(self):
         with tempfile.TemporaryDirectory() as tmp:
-            field_key = PrincipalKey.generate("agent:fieldguide-01.weedsport.ny")
-            wt_key = PrincipalKey.generate("vessel:watchtower.weedsport.ny")
-            pinned_pub = b64u_encode(wt_key.raw_public_bytes())
+            field_key, wt_key, src, dst, enrolled, pinned_pub = self._parties()
             bridge = IdempotentLoRaMailboxBridge(
                 ledger_dir=Path(tmp),
                 watchtower_key=wt_key,
-                enrolled_callers={field_key.agent_id: b64u_encode(field_key.raw_public_bytes())},
+                enrolled_callers=enrolled,
                 handler=lambda _a, _p: "Garden: 68F VPD 1.05",
             )
             req = sign_request_envelope(
@@ -107,11 +234,7 @@ class TestAgentprotoLoRaIdempotent(unittest.TestCase):
                 params={"zone": "flood_table"},
                 nonce="nonce-tamper-check-01",
             )
-            res = bridge.process_request(
-                req,
-                src_addr=InterMeshAddress.parse("fieldguide.weedsport.ny"),
-                dst_addr=InterMeshAddress.parse("watchtower.weedsport.ny"),
-            )
+            res = bridge.process_request(req, src_addr=src, dst_addr=dst)
 
             bad_receipt = dict(res.receipt)
             bad_receipt["execution_seq"] = 2
@@ -130,6 +253,254 @@ class TestAgentprotoLoRaIdempotent(unittest.TestCase):
                     expected_nonce="wrong-nonce",
                     expected_req_digest=req["request_digest"],
                 )
+
+    def test_linux_stat_comm_parentheses_do_not_shift_start_ticks(self):
+        tail = "R " + " ".join("1" for _ in range(18)) + " 555"
+        text = "7 (weir)d) name) " + tail + "\n"
+        self.assertEqual(parse_linux_proc_stat_start_ticks(text), 555)
+
+    def test_live_claim_returns_in_progress_and_never_claims_device_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = _Live(Path(tmp), GARDEN_RESULT_TEXT)
+            live.start()
+            try:
+                retry = live.bridge.process_request(live.req, src_addr=live.src, dst_addr=live.dst, seq_id=2)
+                stored = json.loads(live.record_path.read_text(encoding="utf-8"))
+                self.assertEqual(retry.receipt["status_code"], STATUS_IN_PROGRESS)
+                self.assertFalse(retry.replayed_from_ledger)
+                self.assertEqual(live.calls["n"], 1)
+                self.assertEqual(retry.receipt["result_summary"], "")
+                wire = verify_compact_wire_receipt_offline(
+                    retry.compact_wire_frame.payload,
+                    pinned_watchtower_pub_b64u=live.pinned,
+                    expected_nonce=live.nonce,
+                    expected_req_digest=live.req["request_digest"],
+                )
+                self.assertEqual(wire["result_text"], "")
+                self.assertEqual(stored["state"], "IN_FLIGHT")
+                self.assertNotIn("receipt", stored)
+                self.assertIn(UNESTABLISHED_OUTCOME, retry.receipt["unestablished"])
+                self.assertIn(UNESTABLISHED_DEVICE_STATE, retry.receipt["unestablished"])
+            finally:
+                live.finish()
+            self.assertEqual(live.calls["n"], 1)
+
+    def test_subprocess_restart_reports_indeterminate_without_device_claim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            field_key, wt_key, src, dst, enrolled, pinned = self._parties()
+            ledger = Path(tmp)
+            req, child, _stored = self._child_claim(ledger, field_key, wt_key, src, dst, "nonce-restart-unknown")
+            calls = {"n": 0}
+            bridge = IdempotentLoRaMailboxBridge(
+                ledger_dir=ledger,
+                watchtower_key=wt_key,
+                enrolled_callers=enrolled,
+                handler=lambda _a, _p: calls.__setitem__("n", calls["n"] + 1) or "ran",
+            )
+            recovered = bridge.process_request(req, src_addr=src, dst_addr=dst, seq_id=2)
+            self.assertEqual(child.returncode, CLAIM_AND_DIE_EXIT_CODE)
+            self.assertEqual(recovered.liveness_verdict, "dead")
+            self.assertEqual(recovered.receipt["status_code"], STATUS_OUTCOME_UNKNOWN)
+            self.assertIn(UNESTABLISHED_OUTCOME, recovered.receipt["unestablished"])
+            self.assertEqual(calls["n"], 0)
+            verified = verify_compact_wire_receipt_offline(
+                recovered.compact_wire_frame.payload,
+                pinned_watchtower_pub_b64u=pinned,
+                expected_nonce=req["nonce"],
+                expected_req_digest=req["request_digest"],
+            )
+            self.assertTrue(verified["verified_offline"])
+            self.assertNotIn("device left alone", json.dumps(recovered.receipt).casefold())
+
+    def test_subprocess_restart_with_probe_confirming_promotes_to_completed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            field_key, wt_key, src, dst, enrolled, _pinned = self._parties()
+            ledger = Path(tmp)
+            req, _child, _stored = self._child_claim(ledger, field_key, wt_key, src, dst, "nonce-restart-confirmed")
+            bridge = IdempotentLoRaMailboxBridge(
+                ledger_dir=ledger,
+                watchtower_key=wt_key,
+                enrolled_callers=enrolled,
+                handler=lambda _a, _p: "handler-ran",
+                reconcile_fn=lambda _a, _p: "probe returned a confirmation record",
+            )
+            recovered = bridge.process_request(req, src_addr=src, dst_addr=dst, seq_id=2)
+            self.assertEqual(recovered.liveness_verdict, "dead")
+            self.assertEqual(recovered.ledger_state, "COMPLETED")
+            self.assertEqual(recovered.receipt["status_code"], STATUS_EXECUTED_ONCE)
+            self.assertEqual(recovered.receipt["policy_outcome"], POLICY_RECONCILED_AFTER_RESTART)
+            self.assertEqual(recovered.receipt["unestablished"], [])
+            self.assertEqual(bridge.side_effect_count, 0)
+
+    def test_restart_with_failing_probe_reports_effect_unconfirmed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            field_key, wt_key, src, dst, enrolled, _pinned = self._parties()
+            ledger = Path(tmp)
+            req, _child, _stored = self._child_claim(ledger, field_key, wt_key, src, dst, "nonce-restart-probe-fail")
+
+            def reconcile(_action: str, _params: dict) -> str:
+                raise RuntimeError("reconciliation probe timed out")
+
+            bridge = IdempotentLoRaMailboxBridge(
+                ledger_dir=ledger,
+                watchtower_key=wt_key,
+                enrolled_callers=enrolled,
+                handler=lambda _a, _p: "handler-ran",
+                reconcile_fn=reconcile,
+            )
+            recovered = bridge.process_request(req, src_addr=src, dst_addr=dst, seq_id=2)
+            self.assertEqual(recovered.receipt["status_code"], STATUS_EFFECT_UNCONFIRMED)
+            self.assertIn(UNESTABLISHED_RECONCILIATION, recovered.receipt["unestablished"])
+            self.assertIn(UNESTABLISHED_DEVICE_STATE, recovered.receipt["unestablished"])
+            self.assertEqual(bridge.side_effect_count, 0)
+
+    def test_restart_with_none_probe_reports_effect_unconfirmed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            field_key, wt_key, src, dst, enrolled, _pinned = self._parties()
+            ledger = Path(tmp)
+            req, _child, _stored = self._child_claim(ledger, field_key, wt_key, src, dst, "nonce-restart-probe-none")
+            bridge = IdempotentLoRaMailboxBridge(
+                ledger_dir=ledger,
+                watchtower_key=wt_key,
+                enrolled_callers=enrolled,
+                handler=lambda _a, _p: "handler-ran",
+                reconcile_fn=lambda _a, _p: None,
+            )
+            recovered = bridge.process_request(req, src_addr=src, dst_addr=dst, seq_id=2)
+            self.assertEqual(recovered.receipt["status_code"], STATUS_EFFECT_UNCONFIRMED)
+            self.assertIn(UNESTABLISHED_RECONCILIATION, recovered.receipt["unestablished"])
+            self.assertIn(UNESTABLISHED_DEVICE_STATE, recovered.receipt["unestablished"])
+
+    def test_liveness_undetermined_when_probe_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            field_key, wt_key, src, dst, enrolled, _pinned = self._parties()
+            ledger = Path(tmp)
+            req, _child, _stored = self._child_claim(ledger, field_key, wt_key, src, dst, "nonce-liveness-unknown")
+            calls = {"n": 0}
+            bridge = IdempotentLoRaMailboxBridge(
+                ledger_dir=ledger,
+                watchtower_key=wt_key,
+                enrolled_callers=enrolled,
+                handler=lambda _a, _p: calls.__setitem__("n", calls["n"] + 1) or "ran",
+                owner_liveness_fn=lambda _owner: "undetermined",
+            )
+            recovered = bridge.process_request(req, src_addr=src, dst_addr=dst, seq_id=2)
+            self.assertEqual(recovered.receipt["status_code"], STATUS_OWNER_LIVENESS_UNDETERMINED)
+            self.assertEqual(recovered.liveness_verdict, "undetermined")
+            self.assertIn(UNESTABLISHED_OWNER_LIVENESS, recovered.receipt["unestablished"])
+            self.assertEqual(calls["n"], 0)
+
+    def test_reused_pid_is_not_mistaken_for_live_owner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = _Live(Path(tmp), GARDEN_RESULT_TEXT)
+            live.start()
+            try:
+                stored = json.loads(live.record_path.read_text(encoding="utf-8"))
+                self.assertIn("start_ticks", stored["owner"])
+                self.assertIsInstance(stored["owner"]["start_ticks"], int)
+                self.assertNotIsInstance(stored["owner"]["start_ticks"], bool)
+                stored["owner"]["start_ticks"] = stored["owner"]["start_ticks"] + 1
+                live.record_path.write_text(json.dumps(stored), encoding="utf-8")
+                retry = live.bridge.process_request(live.req, src_addr=live.src, dst_addr=live.dst, seq_id=2)
+                self.assertEqual(retry.liveness_verdict, "dead")
+                self.assertNotEqual(retry.receipt["status_code"], STATUS_IN_PROGRESS)
+                self.assertEqual(retry.receipt["status_code"], STATUS_OUTCOME_UNKNOWN)
+                self.assertEqual(live.calls["n"], 1)
+            finally:
+                live.finish()
+
+    def test_no_outcome_asserts_physical_device_state(self):
+        report = run_demo()
+        blobs = [
+            json.dumps(report["live_claim_test"]),
+            json.dumps(report["restart_test"]),
+            json.dumps(report["probe_failure_test"]),
+            report["restart_test"]["policy_outcome"],
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            field_key, wt_key, src, dst, enrolled, _pinned = self._parties()
+            base = Path(tmp)
+
+            def capture(nonce: str, **kwargs):
+                ledger = base / nonce
+                ledger.mkdir()
+                req, _child, _stored = self._child_claim(ledger, field_key, wt_key, src, dst, nonce)
+                bridge = IdempotentLoRaMailboxBridge(
+                    ledger_dir=ledger,
+                    watchtower_key=wt_key,
+                    enrolled_callers=enrolled,
+                    handler=lambda _a, _p: "handler-ran",
+                    **kwargs,
+                )
+                recovered = bridge.process_request(req, src_addr=src, dst_addr=dst, seq_id=2)
+                blobs.append(json.dumps(recovered.receipt))
+                blobs.append(recovered.receipt["result_summary"])
+                blobs.append(recovered.receipt["policy_outcome"])
+
+            capture("nonce-phrase-3")
+            capture("nonce-phrase-5", reconcile_fn=lambda _a, _p: (_ for _ in ()).throw(RuntimeError("down")))
+            capture("nonce-phrase-6", owner_liveness_fn=lambda _owner: "undetermined")
+
+            live = _Live(base / "phrase-live", GARDEN_RESULT_TEXT)
+            live.start()
+            try:
+                retry = live.bridge.process_request(live.req, src_addr=live.src, dst_addr=live.dst, seq_id=2)
+                blobs.append(json.dumps(retry.receipt))
+                blobs.append(retry.receipt["result_summary"])
+            finally:
+                live.finish()
+
+        folded = "\n".join(blobs).casefold()
+        for phrase in FORBIDDEN_DEVICE_PHRASES:
+            self.assertNotIn(phrase, folded)
+
+    def test_in_progress_is_non_terminal_and_wire_smaller(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            live = _Live(Path(tmp), GARDEN_RESULT_TEXT)
+            live.start()
+            try:
+                retry = live.bridge.process_request(live.req, src_addr=live.src, dst_addr=live.dst, seq_id=2)
+                self.assertEqual(len(retry.compact_wire_frame.payload), 109)
+                self.assertEqual(len(retry.compact_wire_frame.to_bytes()), 125)
+                self.assertEqual(retry.compact_wire_frame.payload[44], 0)
+            finally:
+                live.finish()
+            self.assertFalse(live.thread.is_alive())
+            done = live.bridge.process_request(live.req, src_addr=live.src, dst_addr=live.dst, seq_id=3)
+            self.assertEqual(done.receipt["status_code"], STATUS_EXECUTED_ONCE)
+            self.assertEqual(len(done.compact_wire_frame.payload), 173)
+            self.assertEqual(len(done.compact_wire_frame.to_bytes()), 189)
+
+    def test_receipt_missing_unestablished_field_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            field_key, wt_key, src, dst, enrolled, pinned = self._parties()
+            bridge = IdempotentLoRaMailboxBridge(
+                ledger_dir=Path(tmp),
+                watchtower_key=wt_key,
+                enrolled_callers=enrolled,
+                handler=lambda _a, _p: "Garden: 68F VPD 1.05",
+            )
+            req = sign_request_envelope(
+                field_key,
+                action="garden.status.snapshot",
+                params={"zone": "flood_table"},
+                nonce="nonce-missing-unestablished",
+            )
+            res = bridge.process_request(req, src_addr=src, dst_addr=dst)
+            broken = dict(res.receipt)
+            del broken["unestablished"]
+            reparsed = json.loads(json.dumps(broken))
+            for candidate in (broken, reparsed):
+                with self.assertRaises(OfflineVerificationError) as ctx:
+                    verify_receipt_offline(
+                        candidate,
+                        pinned_watchtower_pub_b64u=pinned,
+                        expected_nonce=req["nonce"],
+                        expected_req_digest=req["request_digest"],
+                    )
+                message = str(ctx.exception).casefold()
+                self.assertIn("contract", message)
+                self.assertIn("unestablished", message)
 
 
 if __name__ == "__main__":
