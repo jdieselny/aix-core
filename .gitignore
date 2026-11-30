@@ -3,3 +3,9 @@ node_modules/
 dist/
 *.log
 .DS_Store
+
+# Python bytecode. The agentproto harness and its tests are run in-tree, so
+# these appear on every test run and must never be committed.
+__pycache__/
+*.pyc
+.pytest_cache/
