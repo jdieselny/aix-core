@@ -132,7 +132,7 @@ With no Internet or DNS, the client verifies the receipt against the gateway's p
 2. Verify the 64-byte Ed25519 signature over the `MB1` body, or over the canonical `MBX-RECEIPT-v1` JSON with the signature member removed.
 3. Verify `nonce_digest` and `request_digest` against the request that was sent.
 4. On the JSON form, require `unestablished` to be present as a list before treating the record as well-formed.
-5. Read `status_code`. Derive `retry_safe` from that code. Do not accept a transport-header bit as a substitute.
+5. Read `status_code` and require a recognized status value (`1` through `6`). Derive `retry_safe` from that signed `status_code`. If the JSON record also carries `retry_safe`, require a Boolean value consistent with that derivation and fail verification otherwise. Do not accept a transport-header bit as a substitute.
 
 ## 3. `MBX-RECEIPT-v1` Wire Format
 
@@ -244,6 +244,8 @@ Any error, a missing proc interface, an unreadable boot identifier, or an unpars
 ## Acknowledgments
 
 I. Schrock (EMILIA Protocol, Inc.) identified the owner-liveness requirement, the `IN_PROGRESS` state, and the rule that an indeterminate outcome sets `retry_safe` to false.
+
+A. Akhtanin (Radiolaria) identified the offline JSON verifier semantic-consistency requirement binding a carried `retry_safe` field to the signed `status_code`.
 
 ## Normative References
 

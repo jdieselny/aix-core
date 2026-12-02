@@ -91,6 +91,10 @@ class TestAgentprotoDraftContract(unittest.TestCase):
         matched = any("effect_unconfirmed" in line and re.search(r"\b5\b", line) for line in self.text.splitlines())
         self.assertTrue(matched)
 
+    def test_offline_verification_requires_retry_safe_consistency_with_status_code(self):
+        self.assertIn("require a Boolean value consistent with that derivation", self.text)
+        self.assertIn("A. Akhtanin", self.text)
+
 
 if __name__ == "__main__":
     unittest.main()

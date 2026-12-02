@@ -47,6 +47,16 @@ STATUS_IN_PROGRESS = 4
 STATUS_EFFECT_UNCONFIRMED = 5
 STATUS_OWNER_LIVENESS_UNDETERMINED = 6
 
+RECOGNIZED_STATUS_CODES = frozenset(
+    {
+        STATUS_EXECUTED_ONCE,
+        STATUS_REFUSED,
+        STATUS_OUTCOME_UNKNOWN,
+        STATUS_IN_PROGRESS,
+        STATUS_EFFECT_UNCONFIRMED,
+        STATUS_OWNER_LIVENESS_UNDETERMINED,
+    }
+)
 RETRY_SAFE_STATUSES = frozenset({STATUS_REFUSED})
 
 UNESTABLISHED_OWNER_LIVENESS = "owner_liveness"
@@ -542,6 +552,19 @@ def pack_compact_wire_receipt(
     return wire
 
 
+def derive_retry_safe(status_code: Any) -> bool:
+    """Derive retry_safe strictly from a recognized MBX-RECEIPT-v1 status_code."""
+    if (
+        isinstance(status_code, bool)
+        or not isinstance(status_code, int)
+        or status_code not in RECOGNIZED_STATUS_CODES
+    ):
+        raise OfflineVerificationError(
+            f"Unrecognized MBX-RECEIPT-v1 status_code: {status_code!r}"
+        )
+    return status_code in RETRY_SAFE_STATUSES
+
+
 def verify_compact_wire_receipt_offline(
     wire: bytes,
     *,
@@ -567,10 +590,13 @@ def verify_compact_wire_receipt_offline(
     if req_prefix != expected_req_digest[:32]:
         raise OfflineVerificationError("Receipt request_digest prefix mismatch")
 
+    derived_retry_safe = derive_retry_safe(status_code)
+
     return {
         "verified_offline": True,
         "wire_magic": "MB1",
         "status_code": status_code,
+        "retry_safe": derived_retry_safe,
         "execution_seq": exec_seq,
         "issued_at_epoch": issued_at,
         "nonce_digest_128": nonce_prefix,
@@ -601,6 +627,17 @@ def verify_receipt_offline(
         raise OfflineVerificationError("MBX-RECEIPT-v1 nonce_digest mismatch")
     if receipt.get("request_digest") != expected_req_digest:
         raise OfflineVerificationError("MBX-RECEIPT-v1 request_digest mismatch")
+
+    status_code = receipt.get("status_code")
+    derived_retry_safe = derive_retry_safe(status_code)
+    if "retry_safe" in receipt:
+        carried_retry_safe = receipt["retry_safe"]
+        if not isinstance(carried_retry_safe, bool) or carried_retry_safe is not derived_retry_safe:
+            raise OfflineVerificationError(
+                f"MBX-RECEIPT-v1 semantic mismatch: retry_safe={carried_retry_safe!r} "
+                f"disagrees with status_code={status_code}"
+            )
+
     return {
         "verified_offline": True,
         "version": receipt["version"],
@@ -609,9 +646,9 @@ def verify_receipt_offline(
         "issued_at": receipt["issued_at"],
         "policy_outcome": receipt["policy_outcome"],
         "result_summary": receipt["result_summary"],
-        "status_code": receipt.get("status_code"),
+        "status_code": status_code,
         "unestablished": list(receipt["unestablished"]),
-        "retry_safe": bool(receipt.get("retry_safe")),
+        "retry_safe": derived_retry_safe,
     }
 
 

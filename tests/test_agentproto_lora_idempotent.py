@@ -19,6 +19,7 @@ from scripts.agentproto_lora_idempotent_demo import (
     STATUS_IN_PROGRESS,
     STATUS_OUTCOME_UNKNOWN,
     STATUS_OWNER_LIVENESS_UNDETERMINED,
+    STATUS_REFUSED,
     UNESTABLISHED_DEVICE_STATE,
     UNESTABLISHED_OUTCOME,
     UNESTABLISHED_OWNER_LIVENESS,
@@ -30,7 +31,9 @@ from scripts.agentproto_lora_idempotent_demo import (
     PrincipalKey,
     b64u_encode,
     build_claim_sidecar,
+    canonical_json,
     nonce_digest,
+    pack_compact_wire_receipt,
     parse_linux_proc_stat_start_ticks,
     run_demo,
     sign_request_envelope,
@@ -501,6 +504,166 @@ class TestAgentprotoLoRaIdempotent(unittest.TestCase):
                 message = str(ctx.exception).casefold()
                 self.assertIn("contract", message)
                 self.assertIn("unestablished", message)
+
+    def _resign_receipt(self, wt_key: PrincipalKey, base_receipt: dict, **overrides) -> dict:
+        unsigned = {k: v for k, v in base_receipt.items() if k != "signature"}
+        for key, value in overrides.items():
+            if value is Ellipsis:
+                unsigned.pop(key, None)
+            else:
+                unsigned[key] = value
+        assert wt_key.private_key is not None
+        sig = wt_key.private_key.sign(canonical_json(unsigned).encode("utf-8"))
+        return {
+            **unsigned,
+            "signature": {
+                **dict(base_receipt["signature"]),
+                "sig_b64u": b64u_encode(sig),
+            },
+        }
+
+    def test_offline_verifier_rejects_signed_retry_safe_disagreement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            field_key, wt_key, src, dst, enrolled, pinned = self._parties()
+            bridge = IdempotentLoRaMailboxBridge(
+                ledger_dir=Path(tmp),
+                watchtower_key=wt_key,
+                enrolled_callers=enrolled,
+                handler=lambda _a, _p: "Garden: 68F VPD 1.05",
+            )
+            req = sign_request_envelope(
+                field_key,
+                action="garden.status.snapshot",
+                params={"zone": "flood_table"},
+                nonce="nonce-retry-safe-semantic-check",
+            )
+            res = bridge.process_request(req, src_addr=src, dst_addr=dst)
+
+            # Authenticated EXECUTED_ONCE receipt with contradictory retry_safe=True
+            contradictory_exec = self._resign_receipt(wt_key, res.receipt, retry_safe=True)
+            with self.assertRaises(OfflineVerificationError) as ctx:
+                verify_receipt_offline(
+                    contradictory_exec,
+                    pinned_watchtower_pub_b64u=pinned,
+                    expected_nonce=req["nonce"],
+                    expected_req_digest=req["request_digest"],
+                )
+            self.assertIn("retry_safe", str(ctx.exception))
+
+            # Authenticated STATUS_REFUSED receipt with contradictory retry_safe=False
+            contradictory_refused = self._resign_receipt(
+                wt_key, res.receipt, status_code=STATUS_REFUSED, retry_safe=False
+            )
+            with self.assertRaises(OfflineVerificationError):
+                verify_receipt_offline(
+                    contradictory_refused,
+                    pinned_watchtower_pub_b64u=pinned,
+                    expected_nonce=req["nonce"],
+                    expected_req_digest=req["request_digest"],
+                )
+
+            # Non-Boolean retry_safe values (0, "false", None) must also fail
+            for bad_val in (0, 1, "false", None):
+                bad_type = self._resign_receipt(wt_key, res.receipt, retry_safe=bad_val)
+                with self.assertRaises(OfflineVerificationError):
+                    verify_receipt_offline(
+                        bad_type,
+                        pinned_watchtower_pub_b64u=pinned,
+                        expected_nonce=req["nonce"],
+                        expected_req_digest=req["request_digest"],
+                    )
+
+    def test_offline_verifier_derives_retry_safe_when_field_omitted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            field_key, wt_key, src, dst, enrolled, pinned = self._parties()
+            bridge = IdempotentLoRaMailboxBridge(
+                ledger_dir=Path(tmp),
+                watchtower_key=wt_key,
+                enrolled_callers=enrolled,
+                handler=lambda _a, _p: "Garden: 68F VPD 1.05",
+            )
+            req = sign_request_envelope(
+                field_key,
+                action="garden.status.snapshot",
+                params={"zone": "flood_table"},
+                nonce="nonce-retry-safe-omitted",
+            )
+            res = bridge.process_request(req, src_addr=src, dst_addr=dst)
+
+            omitted_exec = self._resign_receipt(wt_key, res.receipt, retry_safe=...)
+            verified_exec = verify_receipt_offline(
+                omitted_exec,
+                pinned_watchtower_pub_b64u=pinned,
+                expected_nonce=req["nonce"],
+                expected_req_digest=req["request_digest"],
+            )
+            self.assertFalse(verified_exec["retry_safe"])
+
+            omitted_refused = self._resign_receipt(
+                wt_key, res.receipt, status_code=STATUS_REFUSED, retry_safe=...
+            )
+            verified_refused = verify_receipt_offline(
+                omitted_refused,
+                pinned_watchtower_pub_b64u=pinned,
+                expected_nonce=req["nonce"],
+                expected_req_digest=req["request_digest"],
+            )
+            self.assertTrue(verified_refused["retry_safe"])
+
+    def test_offline_verifier_rejects_unrecognized_or_boolean_status_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            field_key, wt_key, src, dst, enrolled, pinned = self._parties()
+            bridge = IdempotentLoRaMailboxBridge(
+                ledger_dir=Path(tmp),
+                watchtower_key=wt_key,
+                enrolled_callers=enrolled,
+                handler=lambda _a, _p: "Garden: 68F VPD 1.05",
+            )
+            req = sign_request_envelope(
+                field_key,
+                action="garden.status.snapshot",
+                params={"zone": "flood_table"},
+                nonce="nonce-bad-status-code",
+            )
+            res = bridge.process_request(req, src_addr=src, dst_addr=dst)
+
+            for bad_status in (0, 7, 99, None, True, "1"):
+                bad_json = self._resign_receipt(
+                    wt_key, res.receipt, status_code=bad_status, retry_safe=...
+                )
+                with self.assertRaises(OfflineVerificationError):
+                    verify_receipt_offline(
+                        bad_json,
+                        pinned_watchtower_pub_b64u=pinned,
+                        expected_nonce=req["nonce"],
+                        expected_req_digest=req["request_digest"],
+                    )
+
+            # Compact MB1 wire verifier must also derive retry_safe and reject unknown status_code
+            wire_ok = verify_compact_wire_receipt_offline(
+                res.compact_wire_frame.payload,
+                pinned_watchtower_pub_b64u=pinned,
+                expected_nonce=req["nonce"],
+                expected_req_digest=req["request_digest"],
+            )
+            self.assertFalse(wire_ok["retry_safe"])
+
+            bad_wire = pack_compact_wire_receipt(
+                nonce_dig_hex=nonce_digest(req["nonce"]),
+                req_dig_hex=req["request_digest"],
+                execution_seq=1,
+                issued_at_epoch=1795453200,
+                status_code=99,
+                result_text="unknown",
+                watchtower_key=wt_key,
+            )
+            with self.assertRaises(OfflineVerificationError):
+                verify_compact_wire_receipt_offline(
+                    bad_wire,
+                    pinned_watchtower_pub_b64u=pinned,
+                    expected_nonce=req["nonce"],
+                    expected_req_digest=req["request_digest"],
+                )
 
 
 if __name__ == "__main__":
