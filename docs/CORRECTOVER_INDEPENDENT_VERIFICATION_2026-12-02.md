@@ -4,7 +4,7 @@
 - **Date:** `2026-12-02`
 - **Reproducible Harness:** `scripts/correctover_cross_check.py` + `tests/test_correctover_cross_check.py`
 - **Hash-Locked Receipt JSON:** `docs/correctover_cross_check_receipt_2026-12-02.json`
-- **CC0 1.0 Vector Contribution (`DATA-LICENSE` compatible):** `docs/correctover_verifier_divergence_rows_contribution.json`
+- **CC0 1.0 Vector Contribution (`DATA-LICENSE` compatible):** `docs/correctover_verifier_divergence_rows_contribution.json` (`sha256:8755a663...46df`, original `5604dad` cut) and `docs/correctover_rows_contributed_v1.json` (`sha256:95192b7d4cc397aecf29f5100671a9792b204ea63efa3cc8f871b902bb48b8a9`, drop-in `rows.json`-schema cut for `34158b8`)
 
 ---
 
@@ -12,9 +12,11 @@
 
 | Repository | Commit | File | SHA-256 |
 |---|---|---|---|
-| `DSHCorrectover/verifier-divergence-corpus` | `5a67313` | `vectors.json` | `0c5174620a193e172937fe278ea84cbc14d89129d1d58c2503020c6cb9600a04` (matches `manifest.sha256`) |
-| `DSHCorrectover/verifier-divergence-corpus` | `5a67313` | `rows.json` | `c1de781c39e86fef0b44ef7772ab134a4f55cfbb67b45fe724757b7083255691` (matches `manifest.sha256`) |
-| `DSHCorrectover/verifier-divergence-corpus` | `5a67313` | `corpus-build.mjs` | `981ccb1d7e8b0f7c291f68b524fbf621e9f62ae54d509cddee9af2b74936071b` |
+| `DSHCorrectover/verifier-divergence-corpus` | `5a67313` (superseded by `34158b8`) | `vectors.json` | `0c5174620a193e172937fe278ea84cbc14d89129d1d58c2503020c6cb9600a04` (historical pre-erratum lock) |
+| `DSHCorrectover/verifier-divergence-corpus` | `5a67313` (superseded by `34158b8`) | `rows.json` | `c1de781c39e86fef0b44ef7772ab134a4f55cfbb67b45fe724757b7083255691` (historical pre-erratum lock) |
+| `DSHCorrectover/verifier-divergence-corpus` | `5a67313` (superseded by `34158b8`) | `corpus-build.mjs` | `981ccb1d7e8b0f7c291f68b524fbf621e9f62ae54d509cddee9af2b74936071b` |
+| `DSHCorrectover/verifier-divergence-corpus` | `34158b8` (v1.1 erratum, active) | `vectors.json` | `da9b75c282df76d737a0ada7d0eeb7df49f4480ab123e917eeac13d91a48df15` (matches `manifest.sha256`) |
+| `DSHCorrectover/verifier-divergence-corpus` | `34158b8` (v1.1 erratum, active) | `rows.json` | `097176b2a9c8bd8b110b7d538914b12f90e50be5cfe7f16a09e476eb8cd04b96` (matches `manifest.sha256`) |
 | `DSHCorrectover/correctover-recovery-admission` | `edae114` | `recovery-admission-v3-vectors.json` | `be82c7f79b104f0befd16e7e174cff616998fa9bf501d3cb5cf7e4e8e1e14eda` |
 | `DSHCorrectover/correctover-recovery-admission` | `edae114` | `ecr/ecr-vectors-v1.json` | `6d1e9462c7d48f071c8701fdb95c4b33b17505be1211bd9d615bb68fb0d834ec` |
 | `DSHCorrectover/correctover-recovery-admission` | `edae114` | `ecr/verify-binding.py` | `498f1fb8fcd9c882a49df909dcc8cd50efe3cf0515f9547175030bb2e15d79c6` |
@@ -49,6 +51,12 @@ Measured verdicts across 6 verifiers on all 11 fixed-`L` `S`-swept vectors (`doc
 | `pyca/cryptography` `50.0.0` | **11 / 11** | Accepts all 8 canonical + all 3 non-canonical (was `2/8` + `3 null`) |
 | `@noble/curves` `2.4.0` (`zip215: false`) | **0 / 11** | Rejects all 11 |
 | `aix-core` `MBX-RECEIPT-v1` (`1bfd668`, RFC 8032 §8.8) | **0 / 11** | Rejects all 11 (`RSB`, `SIG_ID_ZERO`, `SIG_ZERO_00`); accepts honest prime-order signatures |
+
+### 2.3 Erratum Replay (`34158b8`) & Drop-In `rows-contributed-v1`
+
+- Upstream `DSHCorrectover/verifier-divergence-corpus @ 34158b8` confirmed and fixed all three findings (true RFC 8032 `L`, uniform `Mv` verification across `noble`/`node:crypto`/`openssl`, and identity-`R` `SIG_ZERO`).
+- Independent replay of `node verify.mjs` on `34158b8` (LF-normalized checkout): **`HARD CHECKS ALL PASS`** (`manifest.sha256` matches `vectors.json` `da9b75c2...` and `rows.json` `097176b2...`, 8/8 `8P=I`, 8/8 cofactored equation, 8/8 `noble` + `tweetnacl` verdict replay). Recorded soft divergence datum: **`node:crypto` on Node `v24.14.1` / OpenSSL `3.5.5` accepts 8/8** where the recorded OpenSSL `3.5.8` environment rejects 8/8.
+- **`docs/correctover_rows_contributed_v1.json`** (`sha256:95192b7d4cc397aecf29f5100671a9792b204ea63efa3cc8f871b902bb48b8a9`, CC0 1.0) packages the 11 fixed-`L` scalar-swept rows (rows `0..7` canonical + rows `8..10` non-canonical `y >= p`) in **100% drop-in `rows.json` schema**: exact 7 core keys (`cls`, `encoding`, `order`, `math_eq_rsb`, `msg_variant: null`, `enum_tries`, `sig_rsb_variant_hex`), `:ZERO` suffix matching `34158b8` identity-`R` `SIG_ZERO`, and live-measured verdict columns for `noble-2.4.0` (`default`, `zip215_false`, `zip215_true`), `tweetnacl`, `node-crypto(OpenSSL3.5.5)`, `pyca-50.0.0`, and `aix-core:mbx-receipt-v1(1bfd668)`. The earlier `5604dad` file (`docs/correctover_verifier_divergence_rows_contribution.json`, `8755a663...46df`) is retained unmodified so cited hashes remain valid.
 
 ---
 

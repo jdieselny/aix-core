@@ -122,6 +122,46 @@ class TestCorrectoverCrossCheck(unittest.TestCase):
         self.assertEqual(receipt["part_b_ecr_cross_check"]["total_anchors"], 17)
         self.assertEqual(receipt["part_b_ecr_cross_check"]["divergences_count"], 3)
 
+    def test_rows_contributed_v1_matches_upstream_rows_json_schema(self):
+        rows = json.loads((DOCS / "correctover_rows_contributed_v1.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(rows), 11)
+        required_core = [
+            "cls",
+            "encoding",
+            "order",
+            "math_eq_rsb",
+            "msg_variant",
+            "enum_tries",
+            "sig_rsb_variant_hex",
+        ]
+        required_verifiers = [
+            "noble-2.4.0:default",
+            "noble-2.4.0:zip215_false",
+            "noble-2.4.0:zip215_true",
+            "noble-2.4.0:default:ZERO",
+            "noble-2.4.0:zip215_false:ZERO",
+            "tweetnacl",
+            "tweetnacl:ZERO",
+            "node-crypto(OpenSSL3.5.5)",
+            "node-crypto(OpenSSL3.5.5):ZERO",
+            "pyca-50.0.0",
+            "pyca-50.0.0:ZERO",
+            "aix-core:mbx-receipt-v1(1bfd668)",
+            "aix-core:mbx-receipt-v1(1bfd668):ZERO",
+        ]
+        expected_keys = required_core + required_verifiers
+        for row in rows:
+            self.assertEqual(list(row.keys()), expected_keys)
+            self.assertIsNone(row["msg_variant"])
+            self.assertTrue(row["math_eq_rsb"])
+            self.assertTrue(row["noble-2.4.0:default"])
+            self.assertFalse(row["noble-2.4.0:zip215_false"])
+            self.assertTrue(row["tweetnacl"])
+            self.assertTrue(row["node-crypto(OpenSSL3.5.5)"])
+            self.assertTrue(row["pyca-50.0.0"])
+            self.assertFalse(row["aix-core:mbx-receipt-v1(1bfd668)"])
+            self.assertFalse(row["aix-core:mbx-receipt-v1(1bfd668):ZERO"])
+
 
 if __name__ == "__main__":
     unittest.main()
