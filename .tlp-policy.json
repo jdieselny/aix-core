@@ -1,0 +1,7 @@
+{
+  "repo_visibility": "public",
+  "workorder_default_tlp": "TLP:AMBER",
+  "rules": {
+    "public": "Block TLP:AMBER, TLP:AMBER+STRICT, TLP:YELLOW (alias), and TLP:RED; keep workorders in private repos or -local/."
+  }
+}

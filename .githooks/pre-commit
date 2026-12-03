@@ -1,0 +1,39 @@
+#!/bin/sh
+# Public cleanroom pre-commit gate — TLP 2.0 fail-closed check.
+# Activated with: git config core.hooksPath .githooks
+#
+# Workorders default to TLP:AMBER and must never be committed to a public repo
+# (keep them in a private repo or -local/). TLP:RED never leaves -local/.
+
+set -e
+
+ROOT=$(git rev-parse --show-toplevel)
+TLP_GATE="$ROOT/scripts/tlp_gate.py"
+
+PY=""
+for candidate in python3 python py; do
+    if "$candidate" -c "import sys" >/dev/null 2>&1; then
+        PY="$candidate"
+        break
+    fi
+done
+
+if [ -z "$PY" ]; then
+    echo "pre-commit: FAIL — no python interpreter found (tried python3, python, py)." >&2
+    exit 1
+fi
+
+if [ ! -f "$TLP_GATE" ]; then
+    echo "pre-commit: FAIL — TLP gate missing at $TLP_GATE" >&2
+    exit 1
+fi
+
+if ! "$PY" "$TLP_GATE" --staged --quiet; then
+    echo "" >&2
+    echo "pre-commit: COMMIT REFUSED — TLP boundary violation in public repo." >&2
+    echo "            Workorders default to TLP:AMBER: do not git add/commit into public repos." >&2
+    echo "            Keep workorders in a private repo or -local/." >&2
+    exit 1
+fi
+
+exit 0
