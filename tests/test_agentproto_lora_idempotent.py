@@ -38,6 +38,7 @@ from scripts.agentproto_lora_idempotent_demo import (
     run_demo,
     sign_request_envelope,
     spawn_claim_and_die,
+    spawn_effect_and_die,
     verify_compact_wire_receipt_offline,
     verify_receipt_offline,
 )
@@ -664,6 +665,87 @@ class TestAgentprotoLoRaIdempotent(unittest.TestCase):
                     expected_nonce=req["nonce"],
                     expected_req_digest=req["request_digest"],
                 )
+
+    def test_subprocess_crash_after_effect_before_receipt_keeps_effect_count_one_and_outcome_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            field_key, wt_key, src, dst, enrolled, pinned_pub = self._parties()
+            ledger = Path(tmp)
+            effect_log = ledger / "effects.log"
+            nonce = "nonce-crash-after-effect-01"
+            req = sign_request_envelope(
+                field_key,
+                action="garden.flood_pump.actuate",
+                params={"duration_s": 300},
+                nonce=nonce,
+                iat=1795453200,
+            )
+            sidecar = ledger / "sidecar.json"
+            sidecar.write_text(
+                json.dumps(
+                    build_claim_sidecar(
+                        field_key=field_key,
+                        watchtower_key=wt_key,
+                        envelope=req,
+                        src_addr=src.full,
+                        dst_addr=dst.full,
+                    )
+                ),
+                encoding="utf-8",
+            )
+            child = spawn_effect_and_die(ledger, sidecar, nonce, effect_log)
+            self.assertEqual(child.returncode, CLAIM_AND_DIE_EXIT_CODE, child.stderr)
+            effects_before = [line for line in effect_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(effects_before), 1)
+            stored = json.loads((ledger / f"{nonce_digest(nonce)}.json").read_text(encoding="utf-8"))
+            self.assertEqual(stored["state"], "IN_FLIGHT")
+
+            parent_handler_calls = {"n": 0}
+
+            def parent_handler(action: str, _params: dict) -> str:
+                parent_handler_calls["n"] += 1
+                with open(effect_log, "a", encoding="utf-8") as fh:
+                    fh.write(f"effect:{nonce}:{action}\n")
+                return "should-never-run"
+
+            restarted = IdempotentLoRaMailboxBridge(
+                ledger_dir=ledger,
+                watchtower_key=wt_key,
+                enrolled_callers=enrolled,
+                handler=parent_handler,
+                reconcile_fn=None,
+            )
+            res = restarted.process_request(req, src_addr=src, dst_addr=dst, seq_id=2)
+            self.assertEqual(parent_handler_calls["n"], 0)
+            effects_after = [line for line in effect_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(effects_after), 1)
+            self.assertEqual(res.receipt["status_code"], STATUS_OUTCOME_UNKNOWN)
+            self.assertFalse(res.receipt["retry_safe"])
+            self.assertIn(UNESTABLISHED_OUTCOME, res.receipt["unestablished"])
+            self.assertEqual(res.ledger_state, "OUTCOME_UNKNOWN")
+
+            off_json = verify_receipt_offline(
+                res.receipt,
+                pinned_watchtower_pub_b64u=pinned_pub,
+                expected_nonce=req["nonce"],
+                expected_req_digest=req["request_digest"],
+            )
+            self.assertTrue(off_json["verified_offline"])
+            self.assertFalse(off_json["retry_safe"])
+            off_wire = verify_compact_wire_receipt_offline(
+                res.compact_wire_frame.payload,
+                pinned_watchtower_pub_b64u=pinned_pub,
+                expected_nonce=req["nonce"],
+                expected_req_digest=req["request_digest"],
+            )
+            self.assertTrue(off_wire["verified_offline"])
+            self.assertEqual(off_wire["status_code"], STATUS_OUTCOME_UNKNOWN)
+            self.assertFalse(off_wire["retry_safe"])
+
+            replay = restarted.process_request(req, src_addr=src, dst_addr=dst, seq_id=3)
+            self.assertTrue(replay.replayed_from_ledger)
+            self.assertEqual(replay.receipt["status_code"], STATUS_OUTCOME_UNKNOWN)
+            effects_replay = [line for line in effect_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(effects_replay), 1)
 
 
 if __name__ == "__main__":

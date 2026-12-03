@@ -95,7 +95,7 @@ Re-submitting the identical request — the same nonce and the same payload — 
 |---|---|---|---|---|
 | `1` | `EXECUTED_ONCE` | yes | The handler ran once, or a dead owner's claim was reconciled to a confirmed result. The signed outcome is retained and replayed. | Do not invoke the handler again. |
 | `2` | `REFUSED` | yes | Reserved. Pre-invocation refusal. The handler was not called. | Only after a new nonce, once the refusal cause is fixed. |
-| `3` | `OUTCOME_UNKNOWN` | yes | The owner is dead and no reconciliation probe is configured. Nothing was attempted after the claim. | Forbidden. |
+| `3` | `OUTCOME_UNKNOWN` | yes | The owner is dead and no reconciliation probe is configured. Whether the effect occurred cannot be established. | Forbidden. |
 | `4` | `IN_PROGRESS` | no | The claim is owned by a live executor. No outcome exists. The status carries no device claim. | Forbidden. Poll with the same nonce. |
 | `5` | `EFFECT_UNCONFIRMED` | yes | The owner is dead. A reconciliation probe was attempted and did not confirm (empty result, exception, or timeout). | Forbidden. |
 | `6` | `OWNER_LIVENESS_UNDETERMINED` | yes | The executor could not determine whether the claiming owner is alive. | Forbidden. |
@@ -201,6 +201,7 @@ The same section requires the execution idempotency key to bind the action ident
 | Durable, atomic, ownership-fenced store | `O_CREAT\|O_EXCL` + `fsync` claim carrying `owner` |
 | `execution_indeterminate` | status `3` or status `5`, distinguished by whether a probe was attempted |
 | `effect_unconfirmed` | status `5` |
+| Mechanism-named pre-invocation refusals (`refuse_action`, `refuse_authorization`, etc.) | status `2` (`REFUSED`, reserved — no emission path in this revision). Single signed pre-invocation status on the wire; the gateway MUST emit it only before invocation and retain the specific refusal reason locally. |
 | `retry_safe = false` | derived, not carried: every non-`2` status forbids re-invoking the effect |
 | Authenticated reconciliation | `reconcile_fn` on the DEAD path only |
 

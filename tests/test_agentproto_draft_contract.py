@@ -95,6 +95,13 @@ class TestAgentprotoDraftContract(unittest.TestCase):
         self.assertIn("require a Boolean value consistent with that derivation", self.text)
         self.assertIn("A. Akhtanin", self.text)
 
+    def test_status_3_does_not_claim_nothing_was_attempted_and_grace_table_marks_reserved_refused(self):
+        self.assertNotIn("nothing was attempted after the claim", self.folded)
+        grace_sec = self.text.split("## 4. Conformance to GRACE Section 7", 1)[1].split("## 5.", 1)[0]
+        self.assertIn("REFUSED", grace_sec)
+        self.assertIn("reserved", grace_sec.casefold())
+        self.assertIn("retain the specific refusal reason", grace_sec)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1185,6 +1185,66 @@ def spawn_claim_and_die(ledger_dir: Path, sidecar_path: Path, nonce: str) -> sub
     )
 
 
+def spawn_effect_and_die(
+    ledger_dir: Path,
+    sidecar_path: Path,
+    nonce: str,
+    effect_log_path: Path,
+) -> subprocess.CompletedProcess[str]:
+    script = str(Path(__file__).resolve())
+    return subprocess.run(
+        [
+            sys.executable,
+            script,
+            "--effect-and-die",
+            "--ledger",
+            str(ledger_dir),
+            "--sidecar",
+            str(sidecar_path),
+            "--nonce",
+            nonce,
+            "--effect-log",
+            str(effect_log_path),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+
+def effect_and_die_entrypoint(ledger: str, sidecar: str, nonce: str, effect_log: str) -> None:
+    """Claim IN_FLIGHT, record a durable mock side effect, and die before saving the receipt."""
+    spec = json.loads(Path(sidecar).read_text(encoding="utf-8"))
+    envelope = spec["envelope"]
+    if str(envelope.get("nonce")) != nonce:
+        sys.stderr.write("nonce mismatch\n")
+        os._exit(2)
+    effect_path = Path(effect_log)
+
+    def handler(action: str, _params: dict[str, Any]) -> str:
+        with open(effect_path, "a", encoding="utf-8") as fh:
+            fh.write(f"effect:{nonce}:{action}\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os._exit(CLAIM_AND_DIE_EXIT_CODE)
+
+    watchtower = principal_from_private_b64u(spec["watchtower_agent_id"], spec["watchtower_private_b64u"])
+    bridge = IdempotentLoRaMailboxBridge(
+        ledger_dir=Path(ledger),
+        watchtower_key=watchtower,
+        enrolled_callers={str(spec["caller_id"]): str(spec["caller_public_b64u"])},
+        handler=handler,
+    )
+    bridge.process_request(
+        envelope,
+        src_addr=InterMeshAddress.parse(spec["src_addr"]),
+        dst_addr=InterMeshAddress.parse(spec["dst_addr"]),
+        seq_id=int(spec.get("seq_id") or 1),
+        claim_and_die=False,
+    )
+    os._exit(91)
+
+
 def claim_and_die_entrypoint(ledger: str, sidecar: str, nonce: str) -> None:
     spec = json.loads(Path(sidecar).read_text(encoding="utf-8"))
     envelope = spec["envelope"]
@@ -1426,15 +1486,23 @@ def _demo_probe_failure(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run IETF agentproto LoRa idempotent receipt demo")
     parser.add_argument("--claim-and-die", action="store_true")
+    parser.add_argument("--effect-and-die", action="store_true")
     parser.add_argument("--ledger")
     parser.add_argument("--sidecar")
     parser.add_argument("--nonce")
+    parser.add_argument("--effect-log")
     args = parser.parse_args(argv)
     if args.claim_and_die:
         if not args.ledger or not args.sidecar or not args.nonce:
             sys.stderr.write("claim-and-die requires --ledger, --sidecar, and --nonce\n")
             return 2
         claim_and_die_entrypoint(args.ledger, args.sidecar, args.nonce)
+        return 91
+    if args.effect_and_die:
+        if not args.ledger or not args.sidecar or not args.nonce or not args.effect_log:
+            sys.stderr.write("effect-and-die requires --ledger, --sidecar, --nonce, and --effect-log\n")
+            return 2
+        effect_and_die_entrypoint(args.ledger, args.sidecar, args.nonce, args.effect_log)
         return 91
     print(json.dumps(run_demo(), indent=2))
     return 0
