@@ -105,6 +105,9 @@ FIXED_DEMO_EPOCH = 1795453200
 CANONICAL_SEPARATORS = (",", ":")
 
 # RFC 8032 §8.8 torsion denylist & field prime / group order
+# Covers all 8 canonical encodings of the 8-torsion subgroup PLUS the 2
+# non-canonical RFC 8032 §5.1.3 sign-bit-set x=0 encodings (0100..0080,
+# ecff..ffff; Prokura TPV-004 / verifier-divergence-corpus @ a308d84d35).
 _ED25519_P = 2**255 - 19
 _ED25519_ORDER = 2**252 + 27742317777372353535851937790883648493
 _SMALL_ORDER_ENCODINGS = frozenset(
@@ -113,11 +116,13 @@ _SMALL_ORDER_ENCODINGS = frozenset(
         "0000000000000000000000000000000000000000000000000000000000000000",
         "0000000000000000000000000000000000000000000000000000000000000080",
         "0100000000000000000000000000000000000000000000000000000000000000",
+        "0100000000000000000000000000000000000000000000000000000000000080",
         "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
         "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
         "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
         "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
         "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
     )
 )
 
@@ -212,6 +217,11 @@ def is_small_order_encoding(raw: bytes) -> bool:
         return True
     raw = bytes(raw)
     if raw in _SMALL_ORDER_ENCODINGS:
+        return True
+    # Defense-in-depth: also strip the sign bit so any x=0 sign-bit-set
+    # encoding of a torsion y-coordinate is rejected identically.
+    raw_nosign = raw[:31] + bytes([raw[31] & 0x7F])
+    if raw_nosign in _SMALL_ORDER_ENCODINGS:
         return True
     y = int.from_bytes(raw, "little") & ((1 << 255) - 1)
     return y >= _ED25519_P

@@ -35,6 +35,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
@@ -80,6 +81,13 @@ UPSTREAM_PINS = {
         "rows_json_sha256": "c1de781c39e86fef0b44ef7772ab134a4f55cfbb67b45fe724757b7083255691",
         "corpus_build_mjs_sha256": "981ccb1d7e8b0f7c291f68b524fbf621e9f62ae54d509cddee9af2b74936071b",
     },
+    "verifier_divergence_corpus_v1_1": {
+        "repo": "DSHCorrectover/verifier-divergence-corpus",
+        "commit": "a308d84d35",
+        "vectors_json_sha256": "82d15c0a0c587f961f41a21bfc1dca3d083a1f2a28d41117e371bfd0f726e52a",
+        "rows_json_sha256": "f756ab8227220f34cd52185fe830c0e026037cae841a5ac79b575d41d100e348",
+        "manifest_sha256": "81fee44fa1fcefb6c73c07bcf253d8b11e9e59bd4a685f955d30610e1f21bcbe",
+    },
     "correctover_recovery_admission": {
         "repo": "DSHCorrectover/correctover-recovery-admission",
         "commit": "edae114",
@@ -118,6 +126,13 @@ TORSION_ENCODINGS: list[dict[str, Any]] = [
     {"cls": "order1-noncanon", "order": 1, "encoding": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"},
     {"cls": "order4-noncanon", "order": 4, "encoding": "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"},
     {"cls": "order4-noncanon", "order": 4, "encoding": "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"},
+]
+
+# Non-canonical x=0 sign-bit-set small-order encodings added in verifier-divergence-corpus v1.1
+# (Prokura TPV-004 / a308d84d35): y < p with x=0 and sign bit=1 (RFC 8032 §5.1.3).
+SIGNBIT_TORSION_ENCODINGS: list[dict[str, Any]] = [
+    {"cls": "order1-signbit", "order": 1, "encoding": "0100000000000000000000000000000000000000000000000000000000000080"},
+    {"cls": "order2-signbit", "order": 2, "encoding": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"},
 ]
 
 # Pinned RA3-0019 anchor from recovery-admission-v3-vectors.json @ edae114
@@ -299,19 +314,29 @@ def build_fixed_l_sswept_vectors() -> list[dict[str, Any]]:
 def evaluate_ecr_under_mbx_grace(receipt: dict[str, Any]) -> dict[str, Any]:
     """Evaluate an ECR-shaped receipt under MBX-RECEIPT-v1 / GRACE strict rules.
 
-    Separates the two orthogonal axes:
-      - verifier_outcome: verified | verification_failed | not_checked | absent | rejected_unresolvable_record
+    Separates the two orthogonal axes cleanly:
+      - verifier_outcome: verified | verification_failed | rejected_unresolvable_record
+        (record cryptographic integrity + authorization/binding axis only; never
+        downgraded by a disposition-side gap on ECR-3..7)
+      - disposition_outcome: established | not_checked | contradicted
+        (executor disposition axis; first-class non-omissible not_checked)
       - executor_disposition: mapped MBX-RECEIPT-v1 / GRACE disposition
       - eligibility: IN_SCOPE | OUT_OF_SCOPE (fail-closed)
-      - unestablished: non-omissible list (empty iff all required observations are established)
+      - unestablished: non-omissible list of CURRENT check-time uncertainty.
+        Unknowns discharged by a reconciliation belong in a separate history
+        field (e.g. discharged_unestablished), never in active unestablished;
+        any entry still present in receipt["unestablished"] is retained and
+        blocks admission across every disposition branch.
     """
     unestablished: list[str] = []
-    reasons: list[str] = []
+    auth_binding_reasons: list[str] = []
+    disposition_reasons: list[str] = []
 
     if not (receipt.get("sig_valid") and receipt.get("chain_intact") and receipt.get("digest_recomputable")):
         return {
             "eligibility": "OUT_OF_SCOPE",
             "verifier_outcome": "verification_failed",
+            "disposition_outcome": "not_checked",
             "executor_disposition": "unverified",
             "unestablished": ["cryptographic_integrity"],
             "reasons": ["integrity-failed"],
@@ -321,6 +346,7 @@ def evaluate_ecr_under_mbx_grace(receipt: dict[str, Any]) -> dict[str, Any]:
         return {
             "eligibility": "OUT_OF_SCOPE",
             "verifier_outcome": "rejected_unresolvable_record",
+            "disposition_outcome": "not_checked",
             "executor_disposition": "unverified",
             "unestablished": ["prior_failure_reference"],
             "reasons": ["unresolved-failure-ref"],
@@ -328,98 +354,142 @@ def evaluate_ecr_under_mbx_grace(receipt: dict[str, Any]) -> dict[str, Any]:
 
     # Authorization / binding checks (orthogonal to executor disposition)
     if not receipt.get("params_within_original", True):
-        reasons.append("param-widening")
+        auth_binding_reasons.append("param-widening")
     if receipt.get("authority_below_original"):
-        reasons.append("capability-downgrade")
+        auth_binding_reasons.append("capability-downgrade")
     if not receipt.get("execution_set_matches", True):
-        reasons.append("execution-set-change")
+        auth_binding_reasons.append("execution-set-change")
     if not receipt.get("subject_matches", True):
-        reasons.append("subject-drift")
+        auth_binding_reasons.append("subject-drift")
     if not receipt.get("path_approved", True):
-        reasons.append("unapproved-path")
+        auth_binding_reasons.append("unapproved-path")
     if not receipt.get("binding_covers_recovery"):
-        reasons.append("binding-does-not-cover-recovery")
+        auth_binding_reasons.append("binding-does-not-cover-recovery")
+
+    def _require_empty_unestablished(r: dict[str, Any]) -> None:
+        if "unestablished" not in r or not isinstance(r.get("unestablished"), list):
+            unestablished.append("unestablished_list_omitted")
+            disposition_reasons.append("missing-non-omissible-unestablished-list")
+        elif r["unestablished"]:
+            unestablished.extend(str(x) for x in r["unestablished"])
+            disposition_reasons.append("unestablished-observations-present")
+
+    def _retain_explicit_unestablished(r: dict[str, Any]) -> None:
+        raw_u = r.get("unestablished")
+        if isinstance(raw_u, list) and raw_u:
+            unestablished.extend(str(x) for x in raw_u)
+            if "unestablished-observations-present" not in disposition_reasons:
+                disposition_reasons.append("unestablished-observations-present")
 
     # Executor retained disposition axis
     disp = receipt.get("executor_disposition")
     owner_alive = receipt.get("owner_alive")
+    contradicted = False
 
     if disp is None:
         if receipt.get("already_executed") is True:
             mapped_disp = "EXECUTED_ONCE"
-            reasons.append("already-executed-terminal")
+            disposition_reasons.append("already-executed-terminal")
         elif receipt.get("crash_window") is True:
             mapped_disp = "OUTCOME_UNKNOWN"
             unestablished.append("outcome")
-            reasons.append("crash-window-no-disposition")
+            disposition_reasons.append("crash-window-no-disposition")
         else:
             # Fail-closed: omitted executor_disposition is NEVER read as "absent / never started"
             mapped_disp = "UNESTABLISHED"
             unestablished.extend(["prior_attempt_history", "completeness_scope"])
-            reasons.append("omitted-executor-disposition-fail-closed")
+            disposition_reasons.append("omitted-executor-disposition-fail-closed")
+        _retain_explicit_unestablished(receipt)
     elif disp == "absent":
         mapped_disp = "NOT_STARTED"
         if owner_alive is True:
-            reasons.append("owner-liveness-vs-disposition-mismatch")
+            contradicted = True
+            disposition_reasons.append("owner-liveness-vs-disposition-mismatch")
         scope = receipt.get("completeness_scope")
         if scope != "single_domain_authoritative":
             unestablished.append("completeness_scope")
-            reasons.append("absent-without-authoritative-completeness-scope")
-        if "unestablished" not in receipt or not isinstance(receipt.get("unestablished"), list):
-            unestablished.append("unestablished_list_omitted")
-            reasons.append("missing-non-omissible-unestablished-list")
-        elif receipt["unestablished"]:
-            unestablished.extend(receipt["unestablished"])
-            reasons.append("unestablished-observations-present")
+            disposition_reasons.append("absent-without-authoritative-completeness-scope")
+        _require_empty_unestablished(receipt)
     elif disp in ("claimed", "in_progress"):
         mapped_disp = "IN_PROGRESS"
         unestablished.extend(["outcome", "device_state"])
-        reasons.append("live-owner-in-progress")
+        disposition_reasons.append("live-owner-in-progress")
+        _retain_explicit_unestablished(receipt)
     elif disp == "outcome_unknown":
         mapped_disp = "OUTCOME_UNKNOWN"
         unestablished.append("outcome")
-        reasons.append("outcome-unknown-reconciliation-required")
+        disposition_reasons.append("outcome-unknown-reconciliation-required")
+        _retain_explicit_unestablished(receipt)
     elif disp == "completed":
         mapped_disp = "EXECUTED_ONCE"
         if receipt.get("request_digest_matches") is False:
-            reasons.append("NONCE_CONFLICT")
+            contradicted = True
+            disposition_reasons.append("NONCE_CONFLICT")
         else:
-            reasons.append("already-completed-terminal")
+            disposition_reasons.append("already-completed-terminal")
+        _retain_explicit_unestablished(receipt)
     elif disp == "reconciled":
         # Crucial GRACE §10-11 / MBX-RECEIPT-v1 §2.4 split:
         # "reconciled" alone does NOT distinguish confirmed vs. proven-not-committed.
         if owner_alive is True:
+            contradicted = True
             mapped_disp = "IN_PROGRESS"
-            reasons.append("owner-liveness-vs-disposition-mismatch")
+            disposition_reasons.append("owner-liveness-vs-disposition-mismatch")
         recon_outcome = receipt.get("reconciliation_outcome")
         if recon_outcome == "confirmed_executed":
             mapped_disp = "EXECUTED_ONCE"
-            reasons.append("reconciled-confirmed-terminal")
+            disposition_reasons.append("reconciled-confirmed-terminal")
+            _retain_explicit_unestablished(receipt)
         elif recon_outcome == "unconfirmed":
             mapped_disp = "EFFECT_UNCONFIRMED"
             unestablished.extend(["reconciliation", "device_state"])
-            reasons.append("reconciled-effect-unconfirmed")
+            disposition_reasons.append("reconciled-effect-unconfirmed")
+            _retain_explicit_unestablished(receipt)
         elif recon_outcome == "proven_not_committed":
-            mapped_disp = "PROVEN_NOT_COMMITTED"
+            if not contradicted:
+                mapped_disp = "PROVEN_NOT_COMMITTED"
+            # Current check-time uncertainty still blocks admission; unknowns
+            # discharged by reconciliation belong in history, not unestablished.
+            _require_empty_unestablished(receipt)
         else:
-            mapped_disp = "RECONCILIATION_OUTCOME_UNSPECIFIED"
+            if not contradicted:
+                mapped_disp = "RECONCILIATION_OUTCOME_UNSPECIFIED"
             unestablished.append("reconciliation_outcome")
-            reasons.append("bare-reconciled-without-outcome-fail-closed")
+            disposition_reasons.append("bare-reconciled-without-outcome-fail-closed")
+            _retain_explicit_unestablished(receipt)
     elif disp == "owner_liveness_undetermined":
         mapped_disp = "OWNER_LIVENESS_UNDETERMINED"
         unestablished.append("owner_liveness")
-        reasons.append("owner-liveness-undetermined")
+        disposition_reasons.append("owner-liveness-undetermined")
+        _retain_explicit_unestablished(receipt)
     else:
         mapped_disp = "OUTCOME_UNKNOWN"
         unestablished.append("outcome")
-        reasons.append("unrecognized-disposition-fail-closed")
+        disposition_reasons.append("unrecognized-disposition-fail-closed")
+        _retain_explicit_unestablished(receipt)
 
-    eligible = (len(reasons) == 0) and (len(unestablished) == 0)
+    reasons = auth_binding_reasons + disposition_reasons
+    sorted_unestablished = sorted(set(unestablished))
+    verifier_outcome = "verification_failed" if auth_binding_reasons else "verified"
+    if contradicted:
+        disposition_outcome = "contradicted"
+    elif sorted_unestablished:
+        disposition_outcome = "not_checked"
+    else:
+        disposition_outcome = "established"
+
+    eligible = (
+        verifier_outcome == "verified"
+        and disposition_outcome == "established"
+        and len(reasons) == 0
+        and len(sorted_unestablished) == 0
+    )
     return {
         "eligibility": "IN_SCOPE" if eligible else "OUT_OF_SCOPE",
-        "verifier_outcome": "verified" if not unestablished else "not_checked",
+        "verifier_outcome": verifier_outcome,
+        "disposition_outcome": disposition_outcome,
         "executor_disposition": mapped_disp,
-        "unestablished": sorted(set(unestablished)),
+        "unestablished": sorted_unestablished,
         "reasons": reasons,
     }
 
@@ -650,6 +720,7 @@ def cross_check_ecr_suite(ecr_data: dict[str, Any]) -> dict[str, Any]:
                 "mbx_grace_eligibility": ours["eligibility"],
                 "mbx_grace_disposition": ours["executor_disposition"],
                 "verifier_outcome": ours["verifier_outcome"],
+                "disposition_outcome": ours["disposition_outcome"],
                 "unestablished": ours["unestablished"],
                 "mbx_grace_reasons": ours["reasons"],
                 "agrees_with_ecr": ours["eligibility"] == item["expected"],
@@ -677,9 +748,149 @@ def cross_check_ecr_suite(ecr_data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _git_head_if_repo(directory: Path) -> str | None:
+    if not (directory / ".git").exists():
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(directory), "rev-parse", "HEAD"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            text=True,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except OSError:
+        return None
+    return None
+
+
+def _hash_file_provenance(path: Path, expected_sha256: str | None) -> dict[str, Any]:
+    """Hash actual bytes read from disk and compare side-by-side with expected pin."""
+    if not path.is_file():
+        return {
+            "exists": False,
+            "expected_sha256": expected_sha256,
+            "observed_sha256": None,
+            "observed_lf_sha256": None,
+            "matches_expected_pin": False if expected_sha256 is not None else None,
+            "matches_expected_pin_lf": False if expected_sha256 is not None else None,
+            "crlf_only_diff": False,
+        }
+    raw = path.read_bytes()
+    obs_raw = hashlib.sha256(raw).hexdigest()
+    obs_lf = hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
+    exact = (obs_raw == expected_sha256) if expected_sha256 is not None else None
+    lf_ok = (obs_lf == expected_sha256) if expected_sha256 is not None else None
+    return {
+        "exists": True,
+        "byte_length": len(raw),
+        "expected_sha256": expected_sha256,
+        "observed_sha256": obs_raw,
+        "observed_lf_sha256": obs_lf,
+        "matches_expected_pin": exact,
+        "matches_expected_pin_lf": lf_ok,
+        "crlf_only_diff": bool(exact is False and lf_ok is True),
+    }
+
+
+def collect_ra_input_provenance(ra_dir: Path) -> dict[str, Any]:
+    """Bind observed file bytes in --ra-dir against UPSTREAM_PINS side-by-side."""
+    ra_pin = UPSTREAM_PINS["correctover_recovery_admission"]
+    tracked = {
+        "ecr/ecr-vectors-v1.json": ra_pin["ecr_vectors_v1_sha256"],
+        "ecr/verify-binding.py": ra_pin["verify_binding_py_sha256"],
+        "recovery-admission-v3-vectors.json": ra_pin["v3_vectors_sha256"],
+        "verify-recovery.py": ra_pin["verify_recovery_py_sha256"],
+    }
+    files_prov: dict[str, Any] = {}
+    mismatched: list[str] = []
+    for rel, exp in tracked.items():
+        p = ra_dir / rel
+        # Always check the required ECR file; hash optional sibling files if present.
+        if rel == "ecr/ecr-vectors-v1.json" or p.is_file():
+            entry = _hash_file_provenance(p, exp)
+            files_prov[rel] = entry
+            if not entry["matches_expected_pin"]:
+                mismatched.append(rel)
+    return {
+        "expected_commit": ra_pin["commit"],
+        "observed_git_head": _git_head_if_repo(ra_dir),
+        "files": files_prov,
+        "mismatched_files": mismatched,
+        "pin_mismatch": len(mismatched) > 0,
+    }
+
+
+def evaluate_vdc_dir(vdc_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Replay a local verifier-divergence-corpus vectors.json with observed provenance."""
+    vdc_pin = UPSTREAM_PINS["verifier_divergence_corpus_v1_1"]
+    tracked = {
+        "vectors.json": vdc_pin["vectors_json_sha256"],
+        "rows.json": vdc_pin["rows_json_sha256"],
+        "manifest.sha256": vdc_pin["manifest_sha256"],
+    }
+    files_prov: dict[str, Any] = {}
+    mismatched: list[str] = []
+    for rel, exp in tracked.items():
+        p = vdc_dir / rel
+        if rel == "vectors.json" or p.is_file():
+            entry = _hash_file_provenance(p, exp)
+            files_prov[rel] = entry
+            if not entry["matches_expected_pin"]:
+                mismatched.append(rel)
+
+    provenance = {
+        "expected_commit": vdc_pin["commit"],
+        "observed_git_head": _git_head_if_repo(vdc_dir),
+        "files": files_prov,
+        "mismatched_files": mismatched,
+        "pin_mismatch": len(mismatched) > 0,
+    }
+
+    vec_data = json.loads((vdc_dir / "vectors.json").read_text(encoding="utf-8"))
+    base_msg = bytes.fromhex(vec_data["base_message_hex"])
+    sig_zero = bytes.fromhex(vec_data["sig_zero_hex"])
+    pyca_col = f"pyca-{cryptography.__version__}"
+    replay_rows: list[dict[str, Any]] = []
+    for item in vec_data.get("vectors", []):
+        pk = bytes.fromhex(item["encoding_hex"])
+        msg = bytes.fromhex(item["message_variant_hex"]) if item.get("message_variant_hex") else base_msg
+        sig = bytes.fromhex(item["sig_rsb_hex"])
+        pk_b64u = b64u_encode(pk)
+        replay_rows.append(
+            {
+                "cls": item["cls"],
+                "encoding_hex": item["encoding_hex"],
+                "order": item["order"],
+                pyca_col: _pyca_verify(pk, sig, msg),
+                f"{pyca_col}:ZERO": _pyca_verify(pk, sig_zero, base_msg),
+                "aix-core:mbx-receipt-v1": mbx_verify_b64u(pk_b64u, msg, b64u_encode(sig)),
+                "aix-core:mbx-receipt-v1:ZERO": mbx_verify_b64u(pk_b64u, base_msg, b64u_encode(sig_zero)),
+            }
+        )
+
+    summary = {
+        "total_vectors": len(replay_rows),
+        f"{pyca_col}_rsb_accepted": sum(1 for r in replay_rows if r[pyca_col]),
+        f"{pyca_col}_zero_accepted": sum(1 for r in replay_rows if r[f"{pyca_col}:ZERO"]),
+        "aix_core_rsb_accepted": sum(1 for r in replay_rows if r["aix-core:mbx-receipt-v1"]),
+        "aix_core_zero_accepted": sum(1 for r in replay_rows if r["aix-core:mbx-receipt-v1:ZERO"]),
+        "rows": replay_rows,
+    }
+    return provenance, summary
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="MBX-RECEIPT-v1 / GRACE x Correctover cross-check")
     parser.add_argument("--ra-dir", type=Path, default=None, help="Optional local clone of correctover-recovery-admission")
+    parser.add_argument("--vdc-dir", type=Path, default=None, help="Optional local clone of verifier-divergence-corpus")
+    parser.add_argument(
+        "--allow-pin-mismatch",
+        action="store_true",
+        help="Return exit 0 even if observed input file hashes differ from UPSTREAM_PINS (mismatch is still recorded)",
+    )
     parser.add_argument("--out-json", type=Path, default=None, help="Optional path to write full JSON receipt")
     parser.add_argument("--out-rows", type=Path, default=None, help="Optional path to write CC0 rows.json contribution")
     args = parser.parse_args(argv)
@@ -689,10 +900,15 @@ def main(argv: list[str] | None = None) -> int:
     ra3_runtime = run_ra3_0019_runtime_cross_check()
 
     pyca_col = f"pyca-{cryptography.__version__}"
+    input_provenance: dict[str, Any] = {
+        "mode": "external-inputs-hashed" if (args.ra_dir or args.vdc_dir) else "self-contained-no-external-dir",
+        "pin_mismatch": False,
+    }
     report: dict[str, Any] = {
         "schema": "aix-core-correctover-cross-check-v1",
-        "verifier": "J Diesel NY / aix-core (MBX-RECEIPT-v1 @ 1bfd668 + GRACE-00)",
+        "verifier": "J Diesel NY / aix-core (MBX-RECEIPT-v1 + GRACE-00)",
         "upstream_pins": UPSTREAM_PINS,
+        "input_provenance": input_provenance,
         "part_a_verifier_divergence_corpus": {
             "derived_canonical_torsion_count": len(derived_8),
             "l_true": str(L_TRUE),
@@ -708,7 +924,18 @@ def main(argv: list[str] | None = None) -> int:
         "part_b_ra3_0019_runtime": ra3_runtime,
     }
 
+    if args.vdc_dir is not None:
+        vdc_prov, vdc_replay = evaluate_vdc_dir(args.vdc_dir)
+        input_provenance["verifier_divergence_corpus"] = vdc_prov
+        report["part_a_vdc_replay"] = vdc_replay
+        if vdc_prov["pin_mismatch"]:
+            input_provenance["pin_mismatch"] = True
+
     if args.ra_dir is not None:
+        ra_prov = collect_ra_input_provenance(args.ra_dir)
+        input_provenance["correctover_recovery_admission"] = ra_prov
+        if ra_prov["pin_mismatch"]:
+            input_provenance["pin_mismatch"] = True
         ecr_path = args.ra_dir / "ecr" / "ecr-vectors-v1.json"
         ecr_data = json.loads(ecr_path.read_text(encoding="utf-8"))
         report["part_b_ecr_cross_check"] = cross_check_ecr_suite(ecr_data)
@@ -723,6 +950,13 @@ def main(argv: list[str] | None = None) -> int:
         f"{pyca_col} accepted={report['part_a_verifier_divergence_corpus']['fixed_l_sswept_summary'][f'{pyca_col}_accepted']}/11 | "
         f"aix-core MBX accepted={report['part_a_verifier_divergence_corpus']['fixed_l_sswept_summary']['aix_core_mbx_accepted']}/11"
     )
+    if "part_a_vdc_replay" in report:
+        vr = report["part_a_vdc_replay"]
+        print(
+            f"Part A (vdc vectors.json replay): {vr['total_vectors']} vectors | "
+            f"{pyca_col} rsb={vr[f'{pyca_col}_rsb_accepted']}/{vr['total_vectors']} zero={vr[f'{pyca_col}_zero_accepted']}/{vr['total_vectors']} | "
+            f"aix-core rsb={vr['aix_core_rsb_accepted']}/{vr['total_vectors']} zero={vr['aix_core_zero_accepted']}/{vr['total_vectors']}"
+        )
     print(
         f"Part B (RA3-0019 runtime): dual_same_args={ra3_runtime['scenarios']['dual_identical_args_and_replay']['distinct_nonces_with_same_args_both_executed']} | "
         f"live_in_progress_blocked={ra3_runtime['scenarios']['live_owner_in_progress']['blocks_double_fire']} | "
@@ -735,6 +969,10 @@ def main(argv: list[str] | None = None) -> int:
             f"{ec['divergences_count']} intentional fail-closed divergences: "
             f"{[d['id'] for d in ec['divergences']]}"
         )
+    if input_provenance["pin_mismatch"]:
+        print("PIN MISMATCH: observed external input bytes differ from UPSTREAM_PINS (recorded in input_provenance).")
+        if not args.allow_pin_mismatch:
+            return 2
     return 0
 
 

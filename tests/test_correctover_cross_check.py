@@ -2,17 +2,30 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
+import tempfile
 import unittest
 
+from scripts.agentproto_lora_idempotent_demo import (
+    b64u_encode,
+    is_small_order_encoding,
+    verify_b64u_signature,
+)
 from scripts.correctover_cross_check import (
+    BASE_MESSAGE,
     L_CORPUS_BUILD_TYPO,
     L_TRUE,
     RA3_0019_ANCHOR,
+    SIG_ID_ZERO,
+    SIGNBIT_TORSION_ENCODINGS,
+    UPSTREAM_PINS,
     build_fixed_l_sswept_vectors,
+    collect_ra_input_provenance,
     derive_all_canonical_torsion_encodings,
     evaluate_ecr_under_mbx_grace,
+    main as cross_check_main,
     run_ra3_0019_runtime_cross_check,
 )
 
@@ -79,11 +92,52 @@ class TestCorrectoverCrossCheck(unittest.TestCase):
         self.assertEqual(recon_confirmed["eligibility"], "OUT_OF_SCOPE")
         self.assertEqual(recon_confirmed["executor_disposition"], "EXECUTED_ONCE")
 
-        # Reconciled proven_not_committed -> IN_SCOPE
-        recon_not_committed = evaluate_ecr_under_mbx_grace(
+        # Reconciled proven_not_committed without non-omissible unestablished=[] -> fail closed
+        recon_omitted_u = evaluate_ecr_under_mbx_grace(
             {**base, "executor_disposition": "reconciled", "reconciliation_outcome": "proven_not_committed"}
         )
+        self.assertEqual(recon_omitted_u["eligibility"], "OUT_OF_SCOPE")
+        self.assertEqual(recon_omitted_u["disposition_outcome"], "not_checked")
+        self.assertIn("unestablished_list_omitted", recon_omitted_u["unestablished"])
+
+        # Andrii TPV-005 Obs #2: reconciled + proven_not_committed + active unestablished:["outcome"]
+        # MUST retain "outcome" and fail closed (not discharge active check-time uncertainty).
+        recon_active_u = evaluate_ecr_under_mbx_grace(
+            {
+                **base,
+                "executor_disposition": "reconciled",
+                "reconciliation_outcome": "proven_not_committed",
+                "unestablished": ["outcome"],
+            }
+        )
+        self.assertEqual(recon_active_u["eligibility"], "OUT_OF_SCOPE")
+        self.assertEqual(recon_active_u["verifier_outcome"], "verified")
+        self.assertEqual(recon_active_u["disposition_outcome"], "not_checked")
+        self.assertEqual(recon_active_u["unestablished"], ["outcome"])
+        self.assertIn("unestablished-observations-present", recon_active_u["reasons"])
+
+        # Reconciled proven_not_committed + explicit unestablished:[] (discharged history kept separately) -> IN_SCOPE
+        recon_not_committed = evaluate_ecr_under_mbx_grace(
+            {
+                **base,
+                "executor_disposition": "reconciled",
+                "reconciliation_outcome": "proven_not_committed",
+                "unestablished": [],
+                "discharged_unestablished": ["outcome"],
+            }
+        )
         self.assertEqual(recon_not_committed["eligibility"], "IN_SCOPE")
+        self.assertEqual(recon_not_committed["verifier_outcome"], "verified")
+        self.assertEqual(recon_not_committed["disposition_outcome"], "established")
+        self.assertEqual(recon_not_committed["unestablished"], [])
+
+        # Brennan Dec 2 nuance (ECR-3..7): binding failure stays verification_failed
+        # even when executor_disposition is omitted (two axes remain orthogonal).
+        param_widened = evaluate_ecr_under_mbx_grace({**base, "params_within_original": False})
+        self.assertEqual(param_widened["eligibility"], "OUT_OF_SCOPE")
+        self.assertEqual(param_widened["verifier_outcome"], "verification_failed")
+        self.assertEqual(param_widened["disposition_outcome"], "not_checked")
+        self.assertIn("param-widening", param_widened["reasons"])
 
         # DISP-1 absent without completeness_scope / unestablished -> fail closed
         bare_absent = evaluate_ecr_under_mbx_grace({**base, "executor_disposition": "absent"})
@@ -161,6 +215,83 @@ class TestCorrectoverCrossCheck(unittest.TestCase):
             self.assertTrue(row["pyca-50.0.0"])
             self.assertFalse(row["aix-core:mbx-receipt-v1(1bfd668)"])
             self.assertFalse(row["aix-core:mbx-receipt-v1(1bfd668):ZERO"])
+
+    def test_prokura_signbit_noncanonical_torsion_encodings_rejected(self):
+        """TPV-004 / a308d84d35: x=0 sign-bit-set encodings (0100..0080, ecff..ffff) must be rejected."""
+        self.assertEqual(len(SIGNBIT_TORSION_ENCODINGS), 2)
+        for spec in SIGNBIT_TORSION_ENCODINGS:
+            pk = bytes.fromhex(spec["encoding"])
+            self.assertTrue(is_small_order_encoding(pk), f"missed {spec['cls']}")
+            self.assertFalse(
+                verify_b64u_signature(b64u_encode(pk), BASE_MESSAGE, b64u_encode(SIG_ID_ZERO)),
+                f"accepted SIG_ID_ZERO on {spec['cls']}",
+            )
+            # Also reject real RSB signature from a308d84d35 (R=[S]B, S canonical)
+            rsb_sig = bytes.fromhex(
+                "a6aeb8ee3b4a041640f4f6a78c3528629a72a4e84f782870df4f8ad71d5f5d7a"
+                "1581e97df4102211000000000000000000000000000000000000000000000004"
+            )
+            self.assertFalse(
+                verify_b64u_signature(b64u_encode(pk), BASE_MESSAGE, b64u_encode(rsb_sig)),
+                f"accepted RSB forgery on {spec['cls']}",
+            )
+
+    def test_ra_dir_observed_provenance_catches_mutated_fixture_and_exits_nonzero(self):
+        """TPV-005 Obs #1: mutating --ra-dir fixture must record observed hash mismatch and exit non-zero."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ra_dir = Path(tmp) / "ra_mutated"
+            (ra_dir / "ecr").mkdir(parents=True)
+            fake_ecr = {
+                "vectors": [],
+                "disposition_vectors": [
+                    {
+                        "id": "DISP-5",
+                        "expected": "IN_SCOPE",
+                        "reason_code": "reconciled",
+                        "receipt": {
+                            "sig_valid": True,
+                            "chain_intact": True,
+                            "digest_recomputable": True,
+                            "failure_ref_resolvable": True,
+                            "binding_covers_recovery": True,
+                            "executor_disposition": "reconciled",
+                            "reconciliation_outcome": "proven_not_committed",
+                            "unestablished": [],
+                        },
+                    }
+                ],
+            }
+            ecr_bytes = (json.dumps(fake_ecr, indent=2) + "\n").encode("utf-8")
+            ecr_file = ra_dir / "ecr" / "ecr-vectors-v1.json"
+            ecr_file.write_bytes(ecr_bytes)
+            expected_obs_sha = hashlib.sha256(ecr_bytes).hexdigest()
+
+            prov = collect_ra_input_provenance(ra_dir)
+            self.assertTrue(prov["pin_mismatch"])
+            self.assertEqual(prov["mismatched_files"], ["ecr/ecr-vectors-v1.json"])
+            f_entry = prov["files"]["ecr/ecr-vectors-v1.json"]
+            self.assertEqual(f_entry["observed_sha256"], expected_obs_sha)
+            self.assertEqual(
+                f_entry["expected_sha256"],
+                UPSTREAM_PINS["correctover_recovery_admission"]["ecr_vectors_v1_sha256"],
+            )
+            self.assertFalse(f_entry["matches_expected_pin"])
+
+            out_json = Path(tmp) / "receipt_mutated.json"
+            rc = cross_check_main(["--ra-dir", str(ra_dir), "--out-json", str(out_json)])
+            self.assertEqual(rc, 2)
+            emitted = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertTrue(emitted["input_provenance"]["pin_mismatch"])
+            self.assertEqual(
+                emitted["input_provenance"]["correctover_recovery_admission"]["files"]["ecr/ecr-vectors-v1.json"]["observed_sha256"],
+                expected_obs_sha,
+            )
+
+            # With --allow-pin-mismatch, exit 0 is allowed but mismatch MUST remain recorded
+            rc_allow = cross_check_main(["--ra-dir", str(ra_dir), "--allow-pin-mismatch", "--out-json", str(out_json)])
+            self.assertEqual(rc_allow, 0)
+            emitted2 = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertTrue(emitted2["input_provenance"]["pin_mismatch"])
 
 
 if __name__ == "__main__":

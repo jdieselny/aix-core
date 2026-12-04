@@ -90,6 +90,14 @@ Running all 17 ECR anchors through `evaluate_ecr_under_mbx_grace` (keeping **ret
 ## 4. Reproduce Offline
 
 ```bash
+# Self-contained offline run (fixed-L S-swept vectors + RA3-0019 runtime)
 python3 scripts/correctover_cross_check.py
+
+# Full 17-anchor ECR cross-check + verifier-divergence-corpus v1.1 replay with observed input provenance
+# (exits non-zero if any read file hash differs from UPSTREAM_PINS)
+python3 scripts/correctover_cross_check.py \
+  --ra-dir /path/to/correctover-recovery-admission \
+  --vdc-dir /path/to/verifier-divergence-corpus
+
 python3 -m unittest tests/test_correctover_cross_check.py tests/test_agentproto_lora_idempotent.py tests/test_agentproto_draft_contract.py -v
 ```
