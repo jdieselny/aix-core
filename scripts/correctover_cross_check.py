@@ -766,9 +766,11 @@ def _git_head_if_repo(directory: Path) -> str | None:
     return None
 
 
-def _hash_file_provenance(path: Path, expected_sha256: str | None) -> dict[str, Any]:
-    """Hash actual bytes read from disk and compare side-by-side with expected pin."""
-    if not path.is_file():
+def _hash_file_provenance(
+    path: Path, expected_sha256: str | None, *, raw: bytes | None = None
+) -> dict[str, Any]:
+    """Hash the supplied snapshot, or read a file tracked only for provenance."""
+    if raw is None and not path.is_file():
         return {
             "exists": False,
             "expected_sha256": expected_sha256,
@@ -778,7 +780,8 @@ def _hash_file_provenance(path: Path, expected_sha256: str | None) -> dict[str, 
             "matches_expected_pin_lf": False if expected_sha256 is not None else None,
             "crlf_only_diff": False,
         }
-    raw = path.read_bytes()
+    if raw is None:
+        raw = path.read_bytes()
     obs_raw = hashlib.sha256(raw).hexdigest()
     obs_lf = hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
     exact = (obs_raw == expected_sha256) if expected_sha256 is not None else None
@@ -795,7 +798,7 @@ def _hash_file_provenance(path: Path, expected_sha256: str | None) -> dict[str, 
     }
 
 
-def collect_ra_input_provenance(ra_dir: Path) -> dict[str, Any]:
+def collect_ra_input_provenance(ra_dir: Path, *, ecr_bytes: bytes | None = None) -> dict[str, Any]:
     """Bind observed file bytes in --ra-dir against UPSTREAM_PINS side-by-side."""
     ra_pin = UPSTREAM_PINS["correctover_recovery_admission"]
     tracked = {
@@ -810,7 +813,7 @@ def collect_ra_input_provenance(ra_dir: Path) -> dict[str, Any]:
         p = ra_dir / rel
         # Always check the required ECR file; hash optional sibling files if present.
         if rel == "ecr/ecr-vectors-v1.json" or p.is_file():
-            entry = _hash_file_provenance(p, exp)
+            entry = _hash_file_provenance(p, exp, raw=ecr_bytes if rel == "ecr/ecr-vectors-v1.json" else None)
             files_prov[rel] = entry
             if not entry["matches_expected_pin"]:
                 mismatched.append(rel)
@@ -825,6 +828,7 @@ def collect_ra_input_provenance(ra_dir: Path) -> dict[str, Any]:
 
 def evaluate_vdc_dir(vdc_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     """Replay a local verifier-divergence-corpus vectors.json with observed provenance."""
+    vector_bytes = (vdc_dir / "vectors.json").read_bytes()
     vdc_pin = UPSTREAM_PINS["verifier_divergence_corpus_v1_1"]
     tracked = {
         "vectors.json": vdc_pin["vectors_json_sha256"],
@@ -836,7 +840,7 @@ def evaluate_vdc_dir(vdc_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     for rel, exp in tracked.items():
         p = vdc_dir / rel
         if rel == "vectors.json" or p.is_file():
-            entry = _hash_file_provenance(p, exp)
+            entry = _hash_file_provenance(p, exp, raw=vector_bytes if rel == "vectors.json" else None)
             files_prov[rel] = entry
             if not entry["matches_expected_pin"]:
                 mismatched.append(rel)
@@ -849,7 +853,7 @@ def evaluate_vdc_dir(vdc_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
         "pin_mismatch": len(mismatched) > 0,
     }
 
-    vec_data = json.loads((vdc_dir / "vectors.json").read_text(encoding="utf-8"))
+    vec_data = json.loads(vector_bytes.decode("utf-8"))
     base_msg = bytes.fromhex(vec_data["base_message_hex"])
     sig_zero = bytes.fromhex(vec_data["sig_zero_hex"])
     pyca_col = f"pyca-{cryptography.__version__}"
@@ -932,12 +936,13 @@ def main(argv: list[str] | None = None) -> int:
             input_provenance["pin_mismatch"] = True
 
     if args.ra_dir is not None:
-        ra_prov = collect_ra_input_provenance(args.ra_dir)
+        ecr_path = args.ra_dir / "ecr" / "ecr-vectors-v1.json"
+        ecr_bytes = ecr_path.read_bytes()
+        ra_prov = collect_ra_input_provenance(args.ra_dir, ecr_bytes=ecr_bytes)
         input_provenance["correctover_recovery_admission"] = ra_prov
         if ra_prov["pin_mismatch"]:
             input_provenance["pin_mismatch"] = True
-        ecr_path = args.ra_dir / "ecr" / "ecr-vectors-v1.json"
-        ecr_data = json.loads(ecr_path.read_text(encoding="utf-8"))
+        ecr_data = json.loads(ecr_bytes.decode("utf-8"))
         report["part_b_ecr_cross_check"] = cross_check_ecr_suite(ecr_data)
 
     if args.out_rows is not None:

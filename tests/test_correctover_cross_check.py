@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from scripts.agentproto_lora_idempotent_demo import (
     b64u_encode,
@@ -25,6 +26,7 @@ from scripts.correctover_cross_check import (
     collect_ra_input_provenance,
     derive_all_canonical_torsion_encodings,
     evaluate_ecr_under_mbx_grace,
+    evaluate_vdc_dir,
     main as cross_check_main,
     run_ra3_0019_runtime_cross_check,
 )
@@ -235,6 +237,69 @@ class TestCorrectoverCrossCheck(unittest.TestCase):
                 verify_b64u_signature(b64u_encode(pk), BASE_MESSAGE, b64u_encode(rsb_sig)),
                 f"accepted RSB forgery on {spec['cls']}",
             )
+
+    def test_ra_dir_hashes_and_evaluates_one_read_of_disp_5(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ra_dir = Path(tmp)
+            (ra_dir / "ecr").mkdir()
+            rel = "ecr/ecr-vectors-v1.json"
+            path = ra_dir / rel
+            out = ra_dir / "report.json"
+
+            def fixture_bytes(fields):
+                receipt = {
+                    "sig_valid": True,
+                    "chain_intact": True,
+                    "digest_recomputable": True,
+                    "binding_covers_recovery": True,
+                    "executor_disposition": "reconciled",
+                    **fields,
+                }
+                row = {
+                    "id": "DISP-5",
+                    "expected": "IN_SCOPE",
+                    "reason_code": "reconciled-by-external-evidence",
+                    "receipt": receipt,
+                }
+                return (json.dumps({"disposition_vectors": [row]}) + "\r\n").encode("utf-8")
+
+            # Pin this one-row fixture locally so the test can run offline.
+            pin = hashlib.sha256(fixture_bytes({})).hexdigest()
+            outcome = {"reconciliation_outcome": "proven_not_committed"}
+            cases = [
+                ({}, "RECONCILIATION_OUTCOME_UNSPECIFIED", 0, 0),
+                (outcome, "PROVEN_NOT_COMMITTED", 0, 2),
+                ({**outcome, "unestablished": []}, "PROVEN_NOT_COMMITTED", 1, 2),
+            ]
+            with patch.dict(UPSTREAM_PINS["correctover_recovery_admission"], ecr_vectors_v1_sha256=pin):
+                for fields, disposition, agreements, exit_code in cases:
+                    with self.subTest(fields=fields):
+                        raw = fixture_bytes(fields)
+                        path.write_bytes(raw)
+                        with patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened:
+                            rc = cross_check_main(["--ra-dir", str(ra_dir), "--out-json", str(out)])
+                        self.assertEqual(sum(call.args[0] == path for call in opened.call_args_list), 1)
+                        self.assertEqual(rc, exit_code)
+                        report = json.loads(out.read_bytes())
+                        entry = report["input_provenance"]["correctover_recovery_admission"]["files"][rel]
+                        self.assertEqual(entry["expected_sha256"], pin)
+                        self.assertEqual(entry["observed_sha256"], hashlib.sha256(raw).hexdigest())
+                        self.assertEqual(entry["matches_expected_pin"], not fields)
+                        result = report["part_b_ecr_cross_check"]
+                        self.assertEqual(result["agreements"], agreements)
+                        self.assertEqual(result["rows"][0]["mbx_grace_disposition"], disposition)
+
+    def test_vdc_dir_hashes_and_parses_vectors_from_one_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            vectors = directory / "vectors.json"
+            raw = b'{"base_message_hex":"","sig_zero_hex":"","vectors":[]}\r\n'
+            vectors.write_bytes(raw)
+            with patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened:
+                provenance, summary = evaluate_vdc_dir(directory)
+            self.assertEqual(sum(call.args[0] == vectors for call in opened.call_args_list), 1)
+            self.assertEqual(provenance["files"]["vectors.json"]["observed_sha256"], hashlib.sha256(raw).hexdigest())
+            self.assertEqual(summary["total_vectors"], 0)
 
     def test_ra_dir_observed_provenance_catches_mutated_fixture_and_exits_nonzero(self):
         """TPV-005 Obs #1: mutating --ra-dir fixture must record observed hash mismatch and exit non-zero."""
