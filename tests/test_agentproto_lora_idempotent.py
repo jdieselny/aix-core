@@ -26,19 +26,23 @@ from scripts.agentproto_lora_idempotent_demo import (
     UNESTABLISHED_RECONCILIATION,
     IdempotentLoRaMailboxBridge,
     InterMeshAddress,
+    LedgerCorruptionError,
     NonceConflictError,
     OfflineVerificationError,
     PrincipalKey,
     b64u_encode,
     build_claim_sidecar,
     canonical_json,
+    loads_strict_json,
     nonce_digest,
     pack_compact_wire_receipt,
     parse_linux_proc_stat_start_ticks,
+    request_core_digest,
     run_demo,
     sign_request_envelope,
     spawn_claim_and_die,
     spawn_effect_and_die,
+    verify_b64u_signature,
     verify_compact_wire_receipt_offline,
     verify_receipt_offline,
 )
@@ -746,6 +750,140 @@ class TestAgentprotoLoRaIdempotent(unittest.TestCase):
             self.assertEqual(replay.receipt["status_code"], STATUS_OUTCOME_UNKNOWN)
             effects_replay = [line for line in effect_log.read_text(encoding="utf-8").splitlines() if line.strip()]
             self.assertEqual(len(effects_replay), 1)
+
+    def test_empty_truncated_and_corrupt_ledger_records_fail_closed_and_block_handler(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            field_key, wt_key, src, dst, enrolled, _pinned = self._parties()
+            ledger = Path(tmp)
+            calls = {"n": 0}
+
+            def handler(_a: str, _p: dict) -> str:
+                calls["n"] += 1
+                return "should-never-run"
+
+            bridge = IdempotentLoRaMailboxBridge(
+                ledger_dir=ledger,
+                watchtower_key=wt_key,
+                enrolled_callers=enrolled,
+                handler=handler,
+            )
+            cases = [
+                ("empty", b""),
+                ("whitespace", b"   \n"),
+                ("truncated", b'{"state":"IN_FLIGHT","nonce_digest":"ab'),
+                ("non_object", b"[1, 2, 3]\n"),
+                ("bad_utf8", b"\xff\xfe\x00\x01"),
+                ("duplicate_key", b'{"state":"COMPLETED","state":"IN_FLIGHT"}'),
+            ]
+            for label, payload in cases:
+                nonce = f"nonce-corrupt-{label}"
+                req = sign_request_envelope(
+                    field_key,
+                    action="garden.status.snapshot",
+                    params={"zone": "Room Alpha"},
+                    nonce=nonce,
+                    iat=1795453200,
+                )
+                rec_path = ledger / f"{nonce_digest(nonce)}.json"
+                rec_path.write_bytes(payload)
+                with self.assertRaises(LedgerCorruptionError):
+                    bridge.process_request(req, src_addr=src, dst_addr=dst, seq_id=1)
+                self.assertEqual(calls["n"], 0, f"handler ran on corrupt record: {label}")
+                self.assertEqual(rec_path.read_bytes(), payload, f"corrupt record overwritten: {label}")
+
+    def test_canonical_json_rfc8785_rules_and_duplicate_key_rejection(self):
+        # UTF-16 code unit ordering: U+1F600 (D83D DE00) sorts BEFORE U+E000 (E000) in RFC 8785
+        obj = {"\ue000": 1, "\U0001f600": 2, "a": -0.0, "b": 42}
+        self.assertEqual(canonical_json(obj), '{"a":0,"b":42,"\U0001f600":2,"\ue000":1}')
+        with self.assertRaises(ValueError):
+            canonical_json({"x": float("nan")})
+        with self.assertRaises(ValueError):
+            canonical_json({"x": float("inf")})
+        with self.assertRaises(OfflineVerificationError):
+            loads_strict_json('{"k":1,"k":2}')
+        with self.assertRaises(OfflineVerificationError):
+            loads_strict_json('{"k":NaN}')
+
+    def test_draft_00_pinned_request_and_receipt_vectors(self):
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+
+        caller_priv = ed25519.Ed25519PrivateKey.from_private_bytes(bytes.fromhex("01" * 32))
+        gw_priv = ed25519.Ed25519PrivateKey.from_private_bytes(bytes.fromhex("02" * 32))
+        caller_key = PrincipalKey("agent:handheld-a.mesh.local", caller_priv, caller_priv.public_key())
+        gw_key = PrincipalKey("vessel:gateway-a.mesh.local", gw_priv, gw_priv.public_key())
+
+        caller_pub_b64u = b64u_encode(caller_key.raw_public_bytes())
+        gw_pub_b64u = b64u_encode(gw_key.raw_public_bytes())
+        self.assertEqual(caller_pub_b64u, "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w")
+        self.assertEqual(gw_pub_b64u, "gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q")
+
+        nonce = "mbx-vec-20261208-0001"
+        action = "garden.status.snapshot"
+        params = {"zone": "Room Alpha"}
+        iat = 1795453200
+        result_text = "Garden: Room Alpha 68F VPD 1.05 | Fan 01=ON Pump 001=09:00,17:00"
+        self.assertEqual(len(result_text.encode("utf-8")), 64)
+
+        self.assertEqual(
+            nonce_digest(nonce),
+            "47cfcdcd2957942ba61710e054f8b07e2b09ec3b5e8bc167473a064a3f3bd76e",
+        )
+        req_core = canonical_json({"caller_id": caller_key.agent_id, "action": action, "params": params, "nonce": nonce})
+        self.assertEqual(
+            req_core,
+            '{"action":"garden.status.snapshot","caller_id":"agent:handheld-a.mesh.local","nonce":"mbx-vec-20261208-0001","params":{"zone":"Room Alpha"}}',
+        )
+        req_dig = request_core_digest(caller_key.agent_id, action, params, nonce)
+        self.assertEqual(req_dig, "24e8c3ce080486bfd1fb9fb36f2a7041f267c2bf06a4384a79378c71e3075de3")
+
+        env = sign_request_envelope(caller_key, action=action, params=params, nonce=nonce, iat=iat)
+        self.assertEqual(
+            env["sig_b64u"],
+            "nc7LCnzk-OhyU7lFk7zMZTyGReBh-RLVJ-pYI8Qg62ZqQrMHNrCFQz1ns37mqvX4_HWnJ6HjL4mEr4DuWzmyBQ",
+        )
+        unsigned_env = {k: v for k, v in env.items() if k != "sig_b64u"}
+        self.assertTrue(verify_b64u_signature(caller_pub_b64u, unsigned_env, env["sig_b64u"]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = IdempotentLoRaMailboxBridge(
+                ledger_dir=Path(tmp),
+                watchtower_key=gw_key,
+                enrolled_callers={caller_key.agent_id: caller_pub_b64u},
+                handler=lambda _a, _p: result_text,
+            )
+            receipt, wire = bridge._sign_and_pack_outcome(
+                n_digest=nonce_digest(nonce),
+                calc_req_digest=req_dig,
+                caller_id=caller_key.agent_id,
+                action=action,
+                exec_seq=1,
+                issued_epoch=iat,
+                policy_outcome="ACCEPTED_EXECUTED_ONCE",
+                status_code=STATUS_EXECUTED_ONCE,
+                result_text=result_text,
+                unestablished=[],
+            )
+        self.assertEqual(
+            receipt["signature"]["sig_b64u"],
+            "hWzkcUa3Zn_hbGItgkmxL7SiegxPF1ugvpVwofWK2WQ4kpyddrDYzXWrQdtij2foWWyE-Q4_LD32Ndw8WTnvDw",
+        )
+        self.assertEqual(len(wire), 173)
+        self.assertTrue(
+            verify_receipt_offline(
+                receipt,
+                pinned_watchtower_pub_b64u=gw_pub_b64u,
+                expected_nonce=nonce,
+                expected_req_digest=req_dig,
+            )["verified_offline"]
+        )
+        self.assertTrue(
+            verify_compact_wire_receipt_offline(
+                wire,
+                pinned_watchtower_pub_b64u=gw_pub_b64u,
+                expected_nonce=nonce,
+                expected_req_digest=req_dig,
+            )["verified_offline"]
+        )
 
 
 if __name__ == "__main__":

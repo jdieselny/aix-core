@@ -135,6 +135,10 @@ class OfflineVerificationError(ValueError):
     """Raised when an offline client cannot cryptographically verify a receipt."""
 
 
+class LedgerCorruptionError(OfflineVerificationError):
+    """Raised when an existing ledger record is empty, truncated, or unreadable."""
+
+
 class FrameFlags(IntFlag):
     ACK = 0x0
     DISCOVER = 0x1
@@ -237,8 +241,60 @@ def b64u_decode(text: str) -> bytes:
     return base64.urlsafe_b64decode(clean + pad)
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise OfflineVerificationError(f"Duplicate JSON object key: {k!r}")
+        obj[k] = v
+    return obj
+
+
+def loads_strict_json(text: str) -> Any:
+    """Parse JSON rejecting duplicate object keys and NaN/Infinity constants."""
+    def _bad_const(val: str) -> Any:
+        raise OfflineVerificationError(f"Non-standard JSON constant not allowed: {val!r}")
+
+    return json.loads(
+        text,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=_bad_const,
+    )
+
+
+def _canonicalize_jcs(obj: Any) -> str:
+    """RFC 8785 (JCS) canonical JSON serialization."""
+    if obj is None:
+        return "null"
+    if isinstance(obj, bool):
+        return "true" if obj else "false"
+    if isinstance(obj, int):
+        return str(obj)
+    if isinstance(obj, float):
+        if not (obj == obj) or obj in (float("inf"), float("-inf")):
+            raise ValueError("Non-finite float not permitted in canonical JSON")
+        if obj == 0.0:
+            return "0"
+        if obj.is_integer() and abs(obj) < 1e21:
+            return str(int(obj))
+        return json.dumps(obj, allow_nan=False)
+    if isinstance(obj, str):
+        return json.dumps(obj, ensure_ascii=False)
+    if isinstance(obj, (list, tuple)):
+        return "[" + ",".join(_canonicalize_jcs(item) for item in obj) + "]"
+    if isinstance(obj, Mapping):
+        items = sorted(obj.items(), key=lambda kv: str(kv[0]).encode("utf-16-be"))
+        parts = []
+        for k, v in items:
+            if not isinstance(k, str):
+                raise TypeError(f"Canonical JSON object key must be str, got {type(k).__name__}")
+            parts.append(json.dumps(k, ensure_ascii=False) + ":" + _canonicalize_jcs(v))
+        return "{" + ",".join(parts) + "}"
+    raise TypeError(f"Unsupported type for canonical JSON: {type(obj).__name__}")
+
+
 def canonical_json(obj: Any) -> str:
-    return json.dumps(obj, sort_keys=True, separators=CANONICAL_SEPARATORS, ensure_ascii=False)
+    return _canonicalize_jcs(obj)
 
 
 def compute_digest(data: str | bytes | Mapping[str, Any]) -> str:
@@ -748,14 +804,27 @@ class IdempotentLoRaMailboxBridge:
         return signed_receipt, wire_payload
 
     @staticmethod
-    def _atomic_write_json(target: Path, payload: dict[str, Any]) -> None:
-        tmp_path = target.with_suffix(".json.tmp")
+    def _fsync_directory(dir_path: Path) -> None:
+        """Persist directory entries (create/rename) on POSIX per Linux fsync(2)."""
+        if os.name == "nt":
+            return
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        dir_fd = os.open(str(dir_path), flags)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+    @classmethod
+    def _atomic_write_json(cls, target: Path, payload: dict[str, Any]) -> None:
+        tmp_path = target.with_name(f"{target.name}.{os.getpid()}.tmp")
         with tmp_path.open("w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2)
             fh.write("\n")
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_path, target)
+        cls._fsync_directory(target.parent)
 
     def _frame(
         self,
@@ -847,12 +916,37 @@ class IdempotentLoRaMailboxBridge:
         rec_path = self.ledger_dir / f"{n_digest}.json"
 
         # 1. Existing durable claim check (COMPLETED, IN_FLIGHT, or OUTCOME_UNKNOWN)
-        if rec_path.is_file():
-            stored = json.loads(rec_path.read_text(encoding="utf-8"))
+        # Empty, truncated, corrupt, or unreadable records MUST fail closed and block handler().
+        if rec_path.exists():
+            if not rec_path.is_file():
+                raise LedgerCorruptionError(
+                    f"MBX-RECEIPT-v1 ledger error: {rec_path.name} is not a regular file; blocking invocation"
+                )
+            try:
+                raw_text = rec_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise LedgerCorruptionError(
+                    f"MBX-RECEIPT-v1 ledger error: unreadable record {rec_path.name}; blocking invocation"
+                ) from exc
+            if not raw_text.strip():
+                raise LedgerCorruptionError(
+                    f"MBX-RECEIPT-v1 ledger error: empty record {rec_path.name}; blocking invocation"
+                )
+            try:
+                stored = loads_strict_json(raw_text)
+            except (json.JSONDecodeError, OfflineVerificationError) as exc:
+                raise LedgerCorruptionError(
+                    f"MBX-RECEIPT-v1 ledger error: truncated or malformed record {rec_path.name}; blocking invocation"
+                ) from exc
+            if not isinstance(stored, dict):
+                raise LedgerCorruptionError(
+                    f"MBX-RECEIPT-v1 ledger error: non-object record {rec_path.name}; blocking invocation"
+                )
             if stored.get("request_digest") != calc_req_digest:
+                stored_rd = str(stored.get("request_digest") or "")
                 raise NonceConflictError(
                     f"NONCE_CONFLICT: nonce_digest={n_digest[:16]} reused with mutated payload "
-                    f"(expected {stored.get('request_digest')[:16]}, got {calc_req_digest[:16]})"
+                    f"(expected {stored_rd[:16]}, got {calc_req_digest[:16]})"
                 )
             state = str(stored.get("state") or "COMPLETED")
             if state in TERMINAL_LEDGER_STATES:
@@ -954,7 +1048,7 @@ class IdempotentLoRaMailboxBridge:
                 liveness_verdict=verdict,
             )
 
-        # 2. PHASE 1 — Durable Pre-Execution Claim (O_CREAT | O_EXCL + fsync BEFORE calling handler)
+        # 2. PHASE 1 — Durable Pre-Execution Claim (O_CREAT | O_EXCL + file fsync + dir fsync BEFORE handler)
         claimed_epoch = int(time.time())
         planned_seq = self.side_effect_count + 1
         owner = current_owner_identity(claimed_epoch)
@@ -974,6 +1068,7 @@ class IdempotentLoRaMailboxBridge:
             fh.write("\n")
             fh.flush()
             os.fsync(fh.fileno())
+        self._fsync_directory(self.ledger_dir)
 
         if claim_and_die:
             os._exit(CLAIM_AND_DIE_EXIT_CODE)

@@ -128,7 +128,7 @@ Status `3` MUST include `outcome`. Status `5` MUST include `reconciliation` and 
 
 With no Internet or DNS, the client verifies the receipt against the gateway's pinned 32-byte Ed25519 public key:
 
-1. Reject a public key or signature `R` value in the 8-torsion subgroup or with `y >= p`, and require `0 <= S < L` (RFC 8032).
+1. Reject a 32-byte public key or signature `R` encoding that is one of the ten `y < p` encodings of the Ed25519 8-torsion subgroup. Those ten are the eight canonical encodings plus the two non-canonical `x = 0` encodings whose sign bit is set (RFC 8032, Section 5.1.3). Also reject an encoding whose `y` coordinate is greater than or equal to `p`. Require `0 <= S < L` (RFC 8032).
 2. Verify the 64-byte Ed25519 signature over the `MB1` body, or over the canonical `MBX-RECEIPT-v1` JSON with the signature member removed.
 3. Verify `nonce_digest` and `request_digest` against the request that was sent.
 4. On the JSON form, require `unestablished` to be present as a list before treating the record as well-formed.
