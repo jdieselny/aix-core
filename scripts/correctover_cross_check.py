@@ -311,6 +311,11 @@ def build_fixed_l_sswept_vectors() -> list[dict[str, Any]]:
 # Part B: MBX-RECEIPT-v1 / GRACE evaluator vs. ECR (edae114) & RA3-0019
 # ---------------------------------------------------------------------------
 
+AUTHORITATIVE_COMPLETENESS_SCOPES = frozenset(
+    {"single_domain_authoritative", "all_routes_authoritative"}
+)
+
+
 def evaluate_ecr_under_mbx_grace(receipt: dict[str, Any]) -> dict[str, Any]:
     """Evaluate an ECR-shaped receipt under MBX-RECEIPT-v1 / GRACE strict rules.
 
@@ -366,6 +371,12 @@ def evaluate_ecr_under_mbx_grace(receipt: dict[str, Any]) -> dict[str, Any]:
     if not receipt.get("binding_covers_recovery"):
         auth_binding_reasons.append("binding-does-not-cover-recovery")
 
+    def _require_authoritative_completeness_scope(r: dict[str, Any], *, reason_code: str) -> None:
+        scope = r.get("completeness_scope")
+        if scope not in AUTHORITATIVE_COMPLETENESS_SCOPES:
+            unestablished.append("completeness_scope")
+            disposition_reasons.append(reason_code)
+
     def _require_empty_unestablished(r: dict[str, Any]) -> None:
         if "unestablished" not in r or not isinstance(r.get("unestablished"), list):
             unestablished.append("unestablished_list_omitted")
@@ -405,10 +416,9 @@ def evaluate_ecr_under_mbx_grace(receipt: dict[str, Any]) -> dict[str, Any]:
         if owner_alive is True:
             contradicted = True
             disposition_reasons.append("owner-liveness-vs-disposition-mismatch")
-        scope = receipt.get("completeness_scope")
-        if scope != "single_domain_authoritative":
-            unestablished.append("completeness_scope")
-            disposition_reasons.append("absent-without-authoritative-completeness-scope")
+        _require_authoritative_completeness_scope(
+            receipt, reason_code="absent-without-authoritative-completeness-scope"
+        )
         _require_empty_unestablished(receipt)
     elif disp in ("claimed", "in_progress"):
         mapped_disp = "IN_PROGRESS"
@@ -448,8 +458,13 @@ def evaluate_ecr_under_mbx_grace(receipt: dict[str, Any]) -> dict[str, Any]:
         elif recon_outcome == "proven_not_committed":
             if not contradicted:
                 mapped_disp = "PROVEN_NOT_COMMITTED"
-            # Current check-time uncertainty still blocks admission; unknowns
-            # discharged by reconciliation belong in history, not unestablished.
+            # AH-05 / AH-08 fail-closed coverage gate: proving attempt A did not
+            # commit on route 1 does NOT establish coverage across other routes.
+            # Require explicit authoritative completeness_scope + empty check-time
+            # unestablished; discharged unknowns belong in history, not unestablished.
+            _require_authoritative_completeness_scope(
+                receipt, reason_code="proven-not-committed-without-authoritative-completeness-scope"
+            )
             _require_empty_unestablished(receipt)
         else:
             if not contradicted:

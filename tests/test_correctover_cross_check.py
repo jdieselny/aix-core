@@ -107,6 +107,7 @@ class TestCorrectoverCrossCheck(unittest.TestCase):
                 **base,
                 "executor_disposition": "reconciled",
                 "reconciliation_outcome": "proven_not_committed",
+                "completeness_scope": "single_domain_authoritative",
                 "unestablished": ["outcome"],
             }
         )
@@ -116,12 +117,80 @@ class TestCorrectoverCrossCheck(unittest.TestCase):
         self.assertEqual(recon_active_u["unestablished"], ["outcome"])
         self.assertIn("unestablished-observations-present", recon_active_u["reasons"])
 
-        # Reconciled proven_not_committed + explicit unestablished:[] (discharged history kept separately) -> IN_SCOPE
+        # Reconciled proven_not_committed without completeness_scope -> fail closed (AH-05 coverage gate)
+        recon_no_scope = evaluate_ecr_under_mbx_grace(
+            {
+                **base,
+                "executor_disposition": "reconciled",
+                "reconciliation_outcome": "proven_not_committed",
+                "unestablished": [],
+                "discharged_unestablished": ["outcome"],
+            }
+        )
+        self.assertEqual(recon_no_scope["eligibility"], "OUT_OF_SCOPE")
+        self.assertEqual(recon_no_scope["verifier_outcome"], "verified")
+        self.assertEqual(recon_no_scope["executor_disposition"], "PROVEN_NOT_COMMITTED")
+        self.assertEqual(recon_no_scope["disposition_outcome"], "not_checked")
+        self.assertIn("completeness_scope", recon_no_scope["unestablished"])
+        self.assertIn(
+            "proven-not-committed-without-authoritative-completeness-scope",
+            recon_no_scope["reasons"],
+        )
+
+        # AH-05 (two-route): route-1 proves A did not commit, route-2 unanswered -> hold & name open slot
+        ah05 = evaluate_ecr_under_mbx_grace(
+            {
+                **base,
+                "executor_disposition": "reconciled",
+                "reconciliation_outcome": "proven_not_committed",
+                "completeness_scope": "route_1_only",
+                "unestablished": ["route_2_ledger_coverage"],
+            }
+        )
+        self.assertEqual(ah05["eligibility"], "OUT_OF_SCOPE")
+        self.assertEqual(ah05["verifier_outcome"], "verified")
+        self.assertEqual(ah05["executor_disposition"], "PROVEN_NOT_COMMITTED")
+        self.assertEqual(ah05["disposition_outcome"], "not_checked")
+        self.assertEqual(ah05["unestablished"], ["completeness_scope", "route_2_ledger_coverage"])
+
+        # AH-05 defensive probe: even if caller passes unestablished=[] with partial route_1_only scope -> still hold
+        ah05_empty_u = evaluate_ecr_under_mbx_grace(
+            {
+                **base,
+                "executor_disposition": "reconciled",
+                "reconciliation_outcome": "proven_not_committed",
+                "completeness_scope": "route_1_only",
+                "unestablished": [],
+            }
+        )
+        self.assertEqual(ah05_empty_u["eligibility"], "OUT_OF_SCOPE")
+        self.assertEqual(ah05_empty_u["disposition_outcome"], "not_checked")
+        self.assertEqual(ah05_empty_u["unestablished"], ["completeness_scope"])
+
+        # AH-08: route-1 proves A did not commit + route-2 confirms no attempt under K -> all_routes_authoritative -> IN_SCOPE
+        ah08 = evaluate_ecr_under_mbx_grace(
+            {
+                **base,
+                "executor_disposition": "reconciled",
+                "reconciliation_outcome": "proven_not_committed",
+                "completeness_scope": "all_routes_authoritative",
+                "unestablished": [],
+                "discharged_unestablished": ["outcome", "route_2_ledger_coverage"],
+            }
+        )
+        self.assertEqual(ah08["eligibility"], "IN_SCOPE")
+        self.assertEqual(ah08["verifier_outcome"], "verified")
+        self.assertEqual(ah08["executor_disposition"], "PROVEN_NOT_COMMITTED")
+        self.assertEqual(ah08["disposition_outcome"], "established")
+        self.assertEqual(ah08["unestablished"], [])
+
+        # Reconciled proven_not_committed + single_domain_authoritative + explicit unestablished:[] -> IN_SCOPE
         recon_not_committed = evaluate_ecr_under_mbx_grace(
             {
                 **base,
                 "executor_disposition": "reconciled",
                 "reconciliation_outcome": "proven_not_committed",
+                "completeness_scope": "single_domain_authoritative",
                 "unestablished": [],
                 "discharged_unestablished": ["outcome"],
             }
