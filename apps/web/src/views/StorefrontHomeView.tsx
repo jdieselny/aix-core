@@ -8,6 +8,7 @@ import { ContinuumCoreCard } from "../components/ContinuumCoreCard.js"
 import { CustomerPortalButton } from "../components/CustomerPortalButton.js"
 import { DiyBomCalculator } from "../components/DiyBomCalculator.js"
 import { HeroMedia } from "../components/HeroMedia.js"
+import { LoraGardenShowcase } from "../components/LoraGardenShowcase.js"
 import { Op2026BundleCard } from "../components/Op2026BundleCard.js"
 import { SiteFooter } from "../components/SiteFooter.js"
 import { SiteHeader } from "../components/SiteHeader.js"
@@ -42,6 +43,7 @@ export function StorefrontHomeView({ stock = 2 }: { stock?: number }) {
       <SiteHeader stock={stock} showBanner={false} />
       <main style={main}>
         <HeroMedia />
+        <LoraGardenShowcase />
         <section id="trifecta">
           <TrifectaShowcase />
         </section>
