@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -14,28 +16,34 @@ from scripts.agentproto_lora_idempotent_demo import (
     MTU_MAX_BYTES,
     POLICY_RECONCILED_AFTER_RESTART,
     RECEIPT_SCHEMA_VERSION,
+    REVOCATION_REASON_DEVICE_LOST_OR_STOLEN,
     STATUS_EFFECT_UNCONFIRMED,
     STATUS_EXECUTED_ONCE,
     STATUS_IN_PROGRESS,
     STATUS_OUTCOME_UNKNOWN,
     STATUS_OWNER_LIVENESS_UNDETERMINED,
+    STATUS_RECONCILED_CONFIRMED,
     STATUS_REFUSED,
     UNESTABLISHED_DEVICE_STATE,
+    UNESTABLISHED_EXECUTION_CARDINALITY,
     UNESTABLISHED_OUTCOME,
     UNESTABLISHED_OWNER_LIVENESS,
     UNESTABLISHED_RECONCILIATION,
+    ExecutionAuthorizationError,
     IdempotentLoRaMailboxBridge,
     InterMeshAddress,
     LedgerCorruptionError,
     NonceConflictError,
     OfflineVerificationError,
     PrincipalKey,
+    RetrievalAuthorizationError,
     b64u_encode,
     build_claim_sidecar,
     canonical_json,
     loads_strict_json,
     nonce_digest,
     pack_compact_wire_receipt,
+    pack_revocation_wire_frame,
     parse_linux_proc_stat_start_ticks,
     request_core_digest,
     run_demo,
@@ -45,6 +53,7 @@ from scripts.agentproto_lora_idempotent_demo import (
     verify_b64u_signature,
     verify_compact_wire_receipt_offline,
     verify_receipt_offline,
+    verify_revocation_wire_frame_offline,
 )
 
 FORBIDDEN_DEVICE_PHRASES = (
@@ -215,17 +224,27 @@ class TestAgentprotoLoRaIdempotent(unittest.TestCase):
             self.assertEqual(calls["n"], 0)
             self.assertEqual(bridge.side_effect_count, 0)
             self.assertEqual(recovered.liveness_verdict, "dead")
-            self.assertEqual(recovered.ledger_state, "COMPLETED")
+            self.assertEqual(recovered.ledger_state, "RECONCILED_CONFIRMED")
             self.assertEqual(recovered.receipt["policy_outcome"], POLICY_RECONCILED_AFTER_RESTART)
-            self.assertEqual(recovered.receipt["unestablished"], [])
+            self.assertEqual(recovered.receipt["unestablished"], [UNESTABLISHED_EXECUTION_CARDINALITY])
+            self.assertFalse(recovered.receipt["retry_safe"])
             verified = verify_compact_wire_receipt_offline(
                 recovered.compact_wire_frame.payload,
                 pinned_watchtower_pub_b64u=pinned_pub,
                 expected_nonce="nonce-crash-reconcile-01",
                 expected_req_digest=req["request_digest"],
             )
-            self.assertEqual(verified["status_code"], STATUS_EXECUTED_ONCE)
+            self.assertEqual(verified["status_code"], STATUS_RECONCILED_CONFIRMED)
+            self.assertFalse(verified["retry_safe"])
             self.assertTrue(verified["verified_offline"])
+            verified_json = verify_receipt_offline(
+                recovered.receipt,
+                pinned_watchtower_pub_b64u=pinned_pub,
+                expected_nonce="nonce-crash-reconcile-01",
+                expected_req_digest=req["request_digest"],
+            )
+            self.assertEqual(verified_json["status_code"], STATUS_RECONCILED_CONFIRMED)
+            self.assertEqual(verified_json["unestablished"], [UNESTABLISHED_EXECUTION_CARDINALITY])
 
     def test_offline_verifier_rejects_tampered_result_or_wrong_nonce(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -334,10 +353,11 @@ class TestAgentprotoLoRaIdempotent(unittest.TestCase):
             )
             recovered = bridge.process_request(req, src_addr=src, dst_addr=dst, seq_id=2)
             self.assertEqual(recovered.liveness_verdict, "dead")
-            self.assertEqual(recovered.ledger_state, "COMPLETED")
-            self.assertEqual(recovered.receipt["status_code"], STATUS_EXECUTED_ONCE)
+            self.assertEqual(recovered.ledger_state, "RECONCILED_CONFIRMED")
+            self.assertEqual(recovered.receipt["status_code"], STATUS_RECONCILED_CONFIRMED)
             self.assertEqual(recovered.receipt["policy_outcome"], POLICY_RECONCILED_AFTER_RESTART)
-            self.assertEqual(recovered.receipt["unestablished"], [])
+            self.assertEqual(recovered.receipt["unestablished"], [UNESTABLISHED_EXECUTION_CARDINALITY])
+            self.assertFalse(recovered.receipt["retry_safe"])
             self.assertEqual(bridge.side_effect_count, 0)
 
     def test_restart_with_failing_probe_reports_effect_unconfirmed(self):
@@ -632,7 +652,7 @@ class TestAgentprotoLoRaIdempotent(unittest.TestCase):
             )
             res = bridge.process_request(req, src_addr=src, dst_addr=dst)
 
-            for bad_status in (0, 7, 99, None, True, "1"):
+            for bad_status in (0, 8, 99, None, True, "1"):
                 bad_json = self._resign_receipt(
                     wt_key, res.receipt, status_code=bad_status, retry_safe=...
                 )
@@ -884,6 +904,493 @@ class TestAgentprotoLoRaIdempotent(unittest.TestCase):
                 expected_req_digest=req_dig,
             )["verified_offline"]
         )
+
+    def test_miridon_concurrent_duplicate_burst_while_in_flight(self):
+        """Regression test contributed by Miridon Sadiku: 8 duplicates during active IN_FLIGHT."""
+        with tempfile.TemporaryDirectory() as tmp:
+            started = threading.Event()
+            release = threading.Event()
+            count_lock = threading.Lock()
+            calls = 0
+
+            def handler(_action: str, _params: dict) -> str:
+                nonlocal calls
+                with count_lock:
+                    calls += 1
+                started.set()
+                if not release.wait(15):
+                    raise TimeoutError("handler release timed out")
+                return "test completed"
+
+            field_key, wt_key, src, dst, enrolled, _pinned = self._parties()
+            bridge = IdempotentLoRaMailboxBridge(
+                ledger_dir=Path(tmp),
+                watchtower_key=wt_key,
+                enrolled_callers=enrolled,
+                handler=handler,
+            )
+            request = sign_request_envelope(
+                field_key,
+                action="garden.flood_pump.actuate",
+                params={"duration_s": 300},
+                nonce="independent-concurrency-burst-01",
+                iat=1795453200,
+            )
+
+            def process(seq: int):
+                return bridge.process_request(request, src_addr=src, dst_addr=dst, seq_id=seq)
+
+            with ThreadPoolExecutor(max_workers=9) as pool:
+                original = pool.submit(process, 1)
+                try:
+                    self.assertTrue(started.wait(10), "original handler never started")
+                    duplicate_futures = [pool.submit(process, i) for i in range(2, 10)]
+                    duplicates = [f.result(timeout=10) for f in duplicate_futures]
+                    self.assertTrue(
+                        all(r.receipt["status_code"] == STATUS_IN_PROGRESS for r in duplicates)
+                    )
+                    self.assertEqual(calls, 1, "a duplicate invoked the handler")
+                finally:
+                    release.set()
+                first = original.result(timeout=10)
+                self.assertEqual(first.receipt["status_code"], STATUS_EXECUTED_ONCE)
+                replay = process(10)
+                self.assertTrue(replay.replayed_from_ledger)
+                self.assertEqual(calls, 1)
+
+    def test_synchronized_pre_claim_atomic_link_race_no_file_exists_error_and_single_execution(self):
+        """Phase 1 os.link() race: 8 workers race fresh claim simultaneously with zero errors."""
+        with tempfile.TemporaryDirectory() as tmp:
+            worker_count = 8
+            barrier = threading.Barrier(worker_count, timeout=10)
+            release = threading.Event()
+            entered = threading.Event()
+            count_lock = threading.Lock()
+            calls = 0
+
+            def handler(_action: str, _params: dict) -> str:
+                nonlocal calls
+                with count_lock:
+                    calls += 1
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError("handler release timed out")
+                return "atomic-claim-ok"
+
+            field_key, wt_key, src, dst, enrolled, _pinned = self._parties()
+            bridge = IdempotentLoRaMailboxBridge(
+                ledger_dir=Path(tmp),
+                watchtower_key=wt_key,
+                enrolled_callers=enrolled,
+                handler=handler,
+            )
+            request = sign_request_envelope(
+                field_key,
+                action="garden.flood_pump.actuate",
+                params={"duration_s": 60},
+                nonce="synchronized-pre-claim-race-01",
+                iat=1795453200,
+            )
+
+            def racer(seq: int):
+                barrier.wait()
+                return bridge.process_request(request, src_addr=src, dst_addr=dst, seq_id=seq)
+
+            with ThreadPoolExecutor(max_workers=worker_count) as pool:
+                futures = [pool.submit(racer, i) for i in range(1, worker_count + 1)]
+                self.assertTrue(entered.wait(10), "no worker won the atomic claim")
+                # Let losers hit the IN_FLIGHT record before releasing the winner
+                release.set()
+                results = [f.result(timeout=10) for f in futures]
+
+            self.assertEqual(calls, 1, "handler must execute strictly once under synchronized claim race")
+            statuses = [r.receipt["status_code"] for r in results]
+            self.assertIn(STATUS_EXECUTED_ONCE, statuses)
+            self.assertTrue(
+                all(s in (STATUS_EXECUTED_ONCE, STATUS_IN_PROGRESS) for s in statuses),
+                f"unexpected status codes under race: {statuses}",
+            )
+
+    def test_normative_schema_and_cross_field_issued_at_epoch_validation(self):
+        """Nicholas Kornoelje §3.2: strict field bounds and issued_at <-> issued_at_epoch parity."""
+        with tempfile.TemporaryDirectory() as tmp:
+            field_key, wt_key, src, dst, enrolled, pinned = self._parties()
+            bridge = IdempotentLoRaMailboxBridge(
+                ledger_dir=Path(tmp),
+                watchtower_key=wt_key,
+                enrolled_callers=enrolled,
+                handler=lambda _a, _p: "Garden: 68F VPD 1.05",
+            )
+            req = sign_request_envelope(
+                field_key,
+                action="garden.status.snapshot",
+                params={"zone": "Room Alpha"},
+                nonce="nonce-schema-validation-01",
+                iat=1795453200,
+            )
+            res = bridge.process_request(req, src_addr=src, dst_addr=dst)
+
+            # 1. Cross-field mismatch: issued_at != issued_at_epoch
+            bad_ts = self._resign_receipt(wt_key, res.receipt, issued_at="2026-11-23T17:00:01Z")
+            with self.assertRaises(OfflineVerificationError) as ctx:
+                verify_receipt_offline(
+                    bad_ts,
+                    pinned_watchtower_pub_b64u=pinned,
+                    expected_nonce=req["nonce"],
+                    expected_req_digest=req["request_digest"],
+                )
+            self.assertIn("issued_at", str(ctx.exception))
+
+            # 2. Non-Z / offset RFC 3339 format rejected
+            bad_fmt = self._resign_receipt(wt_key, res.receipt, issued_at="2026-11-23T17:00:00+00:00")
+            with self.assertRaises(OfflineVerificationError):
+                verify_receipt_offline(
+                    bad_fmt,
+                    pinned_watchtower_pub_b64u=pinned,
+                    expected_nonce=req["nonce"],
+                    expected_req_digest=req["request_digest"],
+                )
+
+            # 3. Cross-field result_digest mismatch rejected
+            bad_rd = self._resign_receipt(wt_key, res.receipt, result_digest="0" * 64)
+            with self.assertRaises(OfflineVerificationError):
+                verify_receipt_offline(
+                    bad_rd,
+                    pinned_watchtower_pub_b64u=pinned,
+                    expected_nonce=req["nonce"],
+                    expected_req_digest=req["request_digest"],
+                )
+
+            # 4. Unknown or duplicate unestablished tokens rejected
+            bad_tok = self._resign_receipt(wt_key, res.receipt, unestablished=["made_up_token"])
+            with self.assertRaises(OfflineVerificationError):
+                verify_receipt_offline(
+                    bad_tok,
+                    pinned_watchtower_pub_b64u=pinned,
+                    expected_nonce=req["nonce"],
+                    expected_req_digest=req["request_digest"],
+                )
+
+            # 5. status_code=1 with non-empty unestablished rejected
+            bad_exec_unest = self._resign_receipt(
+                wt_key, res.receipt, unestablished=[UNESTABLISHED_EXECUTION_CARDINALITY]
+            )
+            with self.assertRaises(OfflineVerificationError):
+                verify_receipt_offline(
+                    bad_exec_unest,
+                    pinned_watchtower_pub_b64u=pinned,
+                    expected_nonce=req["nonce"],
+                    expected_req_digest=req["request_digest"],
+                )
+
+            # 6. status_code=7 missing execution_cardinality rejected
+            bad_rec7 = self._resign_receipt(
+                wt_key, res.receipt, status_code=STATUS_RECONCILED_CONFIRMED, unestablished=[]
+            )
+            with self.assertRaises(OfflineVerificationError):
+                verify_receipt_offline(
+                    bad_rec7,
+                    pinned_watchtower_pub_b64u=pinned,
+                    expected_nonce=req["nonce"],
+                    expected_req_digest=req["request_digest"],
+                )
+
+            # 7. Request envelope schema validation (bad v / negative iat)
+            bad_env = dict(req)
+            bad_env["v"] = 2
+            with self.assertRaises(ValueError):
+                bridge.process_request(bad_env, src_addr=src, dst_addr=dst)
+
+    def test_authorization_boundary_retrieval_after_execution_expiry_and_retrieval_denial_non_inference(self):
+        """B1 outcome-check convergence: execution auth vs retrieval auth separation."""
+        with tempfile.TemporaryDirectory() as tmp:
+            field_key, wt_key, src, dst, enrolled, pinned = self._parties()
+            auth_state = {"exec_allowed": True, "retrieval_allowed": True}
+            calls = {"n": 0}
+
+            def handler(_a: str, _p: dict) -> str:
+                calls["n"] += 1
+                return "Actuated once"
+
+            bridge = IdempotentLoRaMailboxBridge(
+                ledger_dir=Path(tmp),
+                watchtower_key=wt_key,
+                enrolled_callers=enrolled,
+                handler=handler,
+                execution_auth_fn=lambda _env: auth_state["exec_allowed"],
+                retrieval_auth_fn=lambda _env: auth_state["retrieval_allowed"],
+            )
+            req1 = sign_request_envelope(
+                field_key,
+                action="garden.flood_pump.actuate",
+                params={"duration_s": 120},
+                nonce="nonce-auth-sep-01",
+                iat=1795453200,
+            )
+            tx1 = bridge.process_request(req1, src_addr=src, dst_addr=dst, seq_id=1)
+            self.assertEqual(calls["n"], 1)
+            self.assertEqual(tx1.receipt["status_code"], STATUS_EXECUTED_ONCE)
+
+            # Outage occurs; execution authority expires/rotates.
+            auth_state["exec_allowed"] = False
+
+            # New nonce MUST be blocked pre-invocation.
+            req2 = sign_request_envelope(
+                field_key,
+                action="garden.flood_pump.actuate",
+                params={"duration_s": 120},
+                nonce="nonce-auth-sep-02",
+                iat=1795453300,
+            )
+            with self.assertRaises(ExecutionAuthorizationError):
+                bridge.process_request(req2, src_addr=src, dst_addr=dst, seq_id=2)
+            self.assertEqual(calls["n"], 1)
+
+            # Read-only retrieval for req1 STILL succeeds without invoking handler.
+            replayed = bridge.process_request(req1, src_addr=src, dst_addr=dst, seq_id=3)
+            self.assertTrue(replayed.replayed_from_ledger)
+            self.assertEqual(calls["n"], 1)
+            self.assertEqual(
+                verify_receipt_offline(
+                    replayed.receipt,
+                    pinned_watchtower_pub_b64u=pinned,
+                    expected_nonce=req1["nonce"],
+                    expected_req_digest=req1["request_digest"],
+                )["status_code"],
+                STATUS_EXECUTED_ONCE,
+            )
+
+            # If retrieval itself is denied, RetrievalAuthorizationError is raised without
+            # mutating the ledger or implying non-execution.
+            auth_state["retrieval_allowed"] = False
+            with self.assertRaises(RetrievalAuthorizationError) as ctx:
+                bridge.process_request(req1, src_addr=src, dst_addr=dst, seq_id=4)
+            self.assertIn("unresolved", str(ctx.exception).casefold())
+            self.assertEqual(calls["n"], 1)
+
+            # Once retrieval permission is restored, the same recorded outcome is recovered.
+            auth_state["retrieval_allowed"] = True
+            recovered = bridge.process_request(req1, src_addr=src, dst_addr=dst, seq_id=5)
+            self.assertEqual(recovered.receipt["status_code"], STATUS_EXECUTED_ONCE)
+            self.assertEqual(calls["n"], 1)
+
+    def test_b1_6_reply_swap_rejection_and_cross_caller_confidentiality(self):
+        """Andrii/Ise B1-6: swapped replies fail binding; cross-caller replay leaks nothing."""
+        with tempfile.TemporaryDirectory() as tmp:
+            caller_a = PrincipalKey.generate("agent:caller-a.mesh.local")
+            caller_b = PrincipalKey.generate("agent:caller-b.mesh.local")
+            wt_key = PrincipalKey.generate("vessel:gateway-a.mesh.local")
+            pinned = b64u_encode(wt_key.raw_public_bytes())
+            src = InterMeshAddress.parse("handheld.mesh.local")
+            dst = InterMeshAddress.parse("gateway.mesh.local")
+            enrolled = {
+                caller_a.agent_id: b64u_encode(caller_a.raw_public_bytes()),
+                caller_b.agent_id: b64u_encode(caller_b.raw_public_bytes()),
+            }
+            bridge = IdempotentLoRaMailboxBridge(
+                ledger_dir=Path(tmp),
+                watchtower_key=wt_key,
+                enrolled_callers=enrolled,
+                handler=lambda _a, p: f"Booked:{p['booking_id']}",
+            )
+
+            # Two distinct inquiries under the same logical booking/task.
+            req_1 = sign_request_envelope(
+                caller_a,
+                action="hotel.booking.confirm",
+                params={"booking_id": "BK-9001"},
+                nonce="inq-001",
+                iat=1795453200,
+            )
+            req_2 = sign_request_envelope(
+                caller_a,
+                action="hotel.booking.confirm",
+                params={"booking_id": "BK-9001"},
+                nonce="inq-002",
+                iat=1795453201,
+            )
+            res_1 = bridge.process_request(req_1, src_addr=src, dst_addr=dst, seq_id=1)
+            res_2 = bridge.process_request(req_2, src_addr=src, dst_addr=dst, seq_id=2)
+
+            # Swapping signed replies between inq-001 and inq-002 MUST fail both JSON and MB1 checks.
+            with self.assertRaises(OfflineVerificationError):
+                verify_receipt_offline(
+                    res_2.receipt,
+                    pinned_watchtower_pub_b64u=pinned,
+                    expected_nonce=req_1["nonce"],
+                    expected_req_digest=req_1["request_digest"],
+                )
+            with self.assertRaises(OfflineVerificationError):
+                verify_compact_wire_receipt_offline(
+                    res_1.compact_wire_frame.payload,
+                    pinned_watchtower_pub_b64u=pinned,
+                    expected_nonce=req_2["nonce"],
+                    expected_req_digest=req_2["request_digest"],
+                )
+
+            # Cross-caller confidentiality: caller_b reusing caller_a's nonce MUST fail closed
+            # with NonceConflictError and NEVER disclose caller_a's recorded outcome.
+            cross_caller_req = sign_request_envelope(
+                caller_b,
+                action="hotel.booking.confirm",
+                params={"booking_id": "BK-9001"},
+                nonce="inq-001",
+                iat=1795453202,
+            )
+            with self.assertRaises(NonceConflictError):
+                bridge.process_request(cross_caller_req, src_addr=src, dst_addr=dst, seq_id=3)
+
+    def test_mr1_signed_key_revocation_tombstone_and_monotonic_epoch(self):
+        """Sub-200B Master-Admin signed MR1 tombstone permanently blocks compromised radio key."""
+        with tempfile.TemporaryDirectory() as tmp:
+            field_key, wt_key, src, dst, enrolled, _pinned = self._parties()
+            admin_key = PrincipalKey.generate("admin:master-a.mesh.local")
+            admin_pub = b64u_encode(admin_key.raw_public_bytes())
+            ledger = Path(tmp)
+            calls = {"n": 0}
+
+            bridge = IdempotentLoRaMailboxBridge(
+                ledger_dir=ledger,
+                watchtower_key=wt_key,
+                enrolled_callers=enrolled,
+                handler=lambda _a, _p: calls.__setitem__("n", calls["n"] + 1) or "ok",
+                master_admin_pub_b64u=admin_pub,
+            )
+            mr1_wire = pack_revocation_wire_frame(
+                target_pubkey_raw=field_key.raw_public_bytes(),
+                revocation_epoch=1,
+                issued_at_epoch=1795453200,
+                reason_code=REVOCATION_REASON_DEVICE_LOST_OR_STOLEN,
+                master_admin_key=admin_key,
+            )
+            self.assertEqual(len(mr1_wire), 109)
+            self.assertLessEqual(len(mr1_wire) + 16, MTU_MAX_BYTES)
+
+            applied = bridge.apply_revocation_frame(mr1_wire)
+            self.assertEqual(applied["revocation_epoch"], 1)
+            self.assertEqual(
+                applied["target_pubkey_hash"],
+                hashlib.sha256(field_key.raw_public_bytes()).hexdigest(),
+            )
+
+            # Replaying the same or lower epoch MUST fail closed.
+            with self.assertRaises(OfflineVerificationError):
+                bridge.apply_revocation_frame(mr1_wire)
+
+            # Revoked caller MUST be blocked pre-invocation even across a gateway restart.
+            restarted = IdempotentLoRaMailboxBridge(
+                ledger_dir=ledger,
+                watchtower_key=wt_key,
+                enrolled_callers=enrolled,
+                handler=lambda _a, _p: calls.__setitem__("n", calls["n"] + 1) or "should-not-run",
+                master_admin_pub_b64u=admin_pub,
+            )
+            req = sign_request_envelope(
+                field_key,
+                action="garden.flood_pump.actuate",
+                params={"duration_s": 300},
+                nonce="nonce-after-revocation-01",
+                iat=1795453250,
+            )
+            with self.assertRaises(ExecutionAuthorizationError):
+                restarted.process_request(req, src_addr=src, dst_addr=dst, seq_id=1)
+            self.assertEqual(calls["n"], 0)
+
+    def test_draft_01_pinned_reconciled_confirmed_and_mr1_vectors(self):
+        """Pin Appendix B status_code=7 (RECONCILED_CONFIRMED) and MR1 revocation vectors."""
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+
+        caller_priv = ed25519.Ed25519PrivateKey.from_private_bytes(bytes.fromhex("01" * 32))
+        gw_priv = ed25519.Ed25519PrivateKey.from_private_bytes(bytes.fromhex("02" * 32))
+        admin_priv = ed25519.Ed25519PrivateKey.from_private_bytes(bytes.fromhex("03" * 32))
+        caller_key = PrincipalKey("agent:handheld-a.mesh.local", caller_priv, caller_priv.public_key())
+        gw_key = PrincipalKey("vessel:gateway-a.mesh.local", gw_priv, gw_priv.public_key())
+        admin_key = PrincipalKey("admin:master-a.mesh.local", admin_priv, admin_priv.public_key())
+
+        gw_pub_b64u = b64u_encode(gw_key.raw_public_bytes())
+        admin_pub_b64u = b64u_encode(admin_key.raw_public_bytes())
+        self.assertEqual(admin_pub_b64u, "7UkoxijRwsbq6QM4kFmVYSlZJzpcY_k2NsFGFKyHN9E")
+
+        nonce = "mbx-vec-20261208-0001"
+        action = "garden.status.snapshot"
+        params = {"zone": "Room Alpha"}
+        iat = 1795453200
+        req_dig = request_core_digest(caller_key.agent_id, action, params, nonce)
+        rec_text = "Reconciled: Room Alpha Pump 001=OFF (target state observed)"
+        self.assertEqual(len(rec_text.encode("utf-8")), 59)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = IdempotentLoRaMailboxBridge(
+                ledger_dir=Path(tmp),
+                watchtower_key=gw_key,
+                enrolled_callers={caller_key.agent_id: b64u_encode(caller_key.raw_public_bytes())},
+                handler=lambda _a, _p: rec_text,
+            )
+            receipt7, wire7 = bridge._sign_and_pack_outcome(
+                n_digest=nonce_digest(nonce),
+                calc_req_digest=req_dig,
+                caller_id=caller_key.agent_id,
+                action=action,
+                exec_seq=1,
+                issued_epoch=iat,
+                policy_outcome=POLICY_RECONCILED_AFTER_RESTART,
+                status_code=STATUS_RECONCILED_CONFIRMED,
+                result_text=rec_text,
+                unestablished=[UNESTABLISHED_EXECUTION_CARDINALITY],
+            )
+
+        self.assertEqual(
+            receipt7["signature"]["sig_b64u"],
+            "GbpfAIqWPXQyGjyByjbAetOEvvXudl8Q4v4Gz9E1W-mQ6bhlG-btt5AcgLcJ4Kxp2_8lwA-RBvNAEyarezAnCw",
+        )
+        self.assertEqual(len(wire7), 168)
+        self.assertEqual(
+            wire7.hex(),
+            "4d423107000000016b04711047cfcdcd2957942ba61710e054f8b07e24e8c3ce"
+            "080486bfd1fb9fb36f2a70413b5265636f6e63696c65643a20526f6f6d20416c"
+            "7068612050756d70203030313d4f46462028746172676574207374617465206f"
+            "627365727665642985c5b5852a88224ea4a0251c0c44b46ae52d6025042106c8"
+            "6a0ea04056c72a18c5acf35c661f2b746db15197b28ae41cb7b23dc63d9a0981"
+            "448ca344cb45e907",
+        )
+        v7 = verify_receipt_offline(
+            receipt7,
+            pinned_watchtower_pub_b64u=gw_pub_b64u,
+            expected_nonce=nonce,
+            expected_req_digest=req_dig,
+        )
+        self.assertEqual(v7["status_code"], STATUS_RECONCILED_CONFIRMED)
+        self.assertEqual(v7["unestablished"], [UNESTABLISHED_EXECUTION_CARDINALITY])
+        self.assertFalse(v7["retry_safe"])
+        v7_wire = verify_compact_wire_receipt_offline(
+            wire7,
+            pinned_watchtower_pub_b64u=gw_pub_b64u,
+            expected_nonce=nonce,
+            expected_req_digest=req_dig,
+        )
+        self.assertEqual(v7_wire["status_code"], STATUS_RECONCILED_CONFIRMED)
+        self.assertFalse(v7_wire["retry_safe"])
+
+        mr1 = pack_revocation_wire_frame(
+            target_pubkey_raw=caller_key.raw_public_bytes(),
+            revocation_epoch=1,
+            issued_at_epoch=iat,
+            reason_code=REVOCATION_REASON_DEVICE_LOST_OR_STOLEN,
+            master_admin_key=admin_key,
+        )
+        self.assertEqual(len(mr1), 109)
+        self.assertEqual(
+            mr1.hex(),
+            "4d523101000000016b04711034750f98bd59fcfc946da45aaabe933be154a4b5"
+            "094e1c4abf42866505f3c97e02f04dedb3e91a154d4d1d8dcc9765864ac1aaf0"
+            "07544ff55206d45f2924c595201edef53beb3de64c7a376663f118ff84fdbbec"
+            "76ef11f51cc0bff35f14364000",
+        )
+        vmr1 = verify_revocation_wire_frame_offline(
+            mr1, pinned_master_admin_pub_b64u=admin_pub_b64u, min_revocation_epoch=0
+        )
+        self.assertTrue(vmr1["verified_offline"])
+        self.assertEqual(vmr1["revocation_epoch"], 1)
 
 
 if __name__ == "__main__":

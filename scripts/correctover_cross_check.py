@@ -56,6 +56,7 @@ from scripts.agentproto_lora_idempotent_demo import (  # noqa: E402
     STATUS_IN_PROGRESS,
     STATUS_OUTCOME_UNKNOWN,
     STATUS_OWNER_LIVENESS_UNDETERMINED,
+    STATUS_RECONCILED_CONFIRMED,
     IdempotentLoRaMailboxBridge,
     InterMeshAddress,
     NonceConflictError,
@@ -713,7 +714,7 @@ def run_ra3_0019_runtime_cross_check() -> dict[str, Any]:
         assert results["scenarios"]["crash_outcome_unknown"]["status_code"] == STATUS_OUTCOME_UNKNOWN
         assert results["scenarios"]["crash_reconcile_unconfirmed"]["status_code"] == STATUS_EFFECT_UNCONFIRMED
         assert results["scenarios"]["crash_liveness_undetermined"]["status_code"] == STATUS_OWNER_LIVENESS_UNDETERMINED
-        assert results["scenarios"]["crash_reconcile_confirmed_terminal"]["status_code"] == STATUS_EXECUTED_ONCE
+        assert results["scenarios"]["crash_reconcile_confirmed_terminal"]["status_code"] == STATUS_RECONCILED_CONFIRMED
         assert results["scenarios"]["crash_reconcile_confirmed_terminal"]["retry_safe"] is False
 
     return results

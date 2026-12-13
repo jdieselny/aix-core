@@ -15,11 +15,13 @@ import argparse
 import base64
 import ctypes
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import IntFlag
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import struct
 import subprocess
@@ -40,12 +42,26 @@ MAX_PAYLOAD_BYTES = MTU_MAX_BYTES - HEADER_SIZE_BYTES  # 184 bytes
 
 RECEIPT_SCHEMA_VERSION = "MBX-RECEIPT-v1"
 COMPACT_WIRE_MAGIC = b"MB1"
+REVOCATION_WIRE_MAGIC = b"MR1"
+REVOCATION_FLAG_PERMANENT = 0x01
+REVOCATION_REASON_KEY_COMPROMISED = 1
+REVOCATION_REASON_DEVICE_LOST_OR_STOLEN = 2
+REVOCATION_REASON_DECOMMISSIONED = 3
+RECOGNIZED_REVOCATION_REASONS = frozenset(
+    {
+        REVOCATION_REASON_KEY_COMPROMISED,
+        REVOCATION_REASON_DEVICE_LOST_OR_STOLEN,
+        REVOCATION_REASON_DECOMMISSIONED,
+    }
+)
+
 STATUS_EXECUTED_ONCE = 1
 STATUS_REFUSED = 2  # RESERVED. Defined, never emitted.
 STATUS_OUTCOME_UNKNOWN = 3
 STATUS_IN_PROGRESS = 4
 STATUS_EFFECT_UNCONFIRMED = 5
 STATUS_OWNER_LIVENESS_UNDETERMINED = 6
+STATUS_RECONCILED_CONFIRMED = 7
 
 RECOGNIZED_STATUS_CODES = frozenset(
     {
@@ -55,6 +71,7 @@ RECOGNIZED_STATUS_CODES = frozenset(
         STATUS_IN_PROGRESS,
         STATUS_EFFECT_UNCONFIRMED,
         STATUS_OWNER_LIVENESS_UNDETERMINED,
+        STATUS_RECONCILED_CONFIRMED,
     }
 )
 RETRY_SAFE_STATUSES = frozenset({STATUS_REFUSED})
@@ -64,13 +81,29 @@ UNESTABLISHED_DEVICE_STATE = "device_state"
 UNESTABLISHED_OUTCOME = "outcome"
 UNESTABLISHED_RECEIPT_RETAINED = "receipt_retained"
 UNESTABLISHED_RECONCILIATION = "reconciliation"
+UNESTABLISHED_EXECUTION_CARDINALITY = "execution_cardinality"
 UNESTABLISHED_VOCABULARY = (
     UNESTABLISHED_OWNER_LIVENESS,
     UNESTABLISHED_DEVICE_STATE,
     UNESTABLISHED_OUTCOME,
     UNESTABLISHED_RECEIPT_RETAINED,
     UNESTABLISHED_RECONCILIATION,
+    UNESTABLISHED_EXECUTION_CARDINALITY,
 )
+UNESTABLISHED_VOCABULARY_SET = frozenset(UNESTABLISHED_VOCABULARY)
+
+REQUIRED_UNESTABLISHED_BY_STATUS: dict[int, frozenset[str]] = {
+    STATUS_EXECUTED_ONCE: frozenset(),
+    STATUS_REFUSED: frozenset(),
+    STATUS_OUTCOME_UNKNOWN: frozenset({UNESTABLISHED_OUTCOME}),
+    STATUS_IN_PROGRESS: frozenset({UNESTABLISHED_OUTCOME, UNESTABLISHED_DEVICE_STATE}),
+    STATUS_EFFECT_UNCONFIRMED: frozenset({UNESTABLISHED_RECONCILIATION, UNESTABLISHED_DEVICE_STATE}),
+    STATUS_OWNER_LIVENESS_UNDETERMINED: frozenset({UNESTABLISHED_OWNER_LIVENESS}),
+    STATUS_RECONCILED_CONFIRMED: frozenset({UNESTABLISHED_EXECUTION_CARDINALITY}),
+}
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_RFC3339_UTC_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z$")
 
 RESULT_TEXT_IN_PROGRESS = ""
 RESULT_TEXT_OUTCOME_UNKNOWN = "indeterminate"
@@ -87,6 +120,7 @@ POLICY_OWNER_LIVENESS_UNDETERMINED = "OWNER_LIVENESS_UNDETERMINED"
 TERMINAL_LEDGER_STATES = frozenset(
     {
         "COMPLETED",
+        "RECONCILED_CONFIRMED",
         "OUTCOME_UNKNOWN",
         "EFFECT_UNCONFIRMED",
         "OWNER_LIVENESS_UNDETERMINED",
@@ -137,6 +171,19 @@ class OfflineVerificationError(ValueError):
 
 class LedgerCorruptionError(OfflineVerificationError):
     """Raised when an existing ledger record is empty, truncated, or unreadable."""
+
+
+class ExecutionAuthorizationError(PermissionError):
+    """Raised pre-invocation when a fresh execution request lacks authorization."""
+
+
+class RetrievalAuthorizationError(PermissionError):
+    """Raised when outcome-receipt retrieval is denied.
+
+    Per B1 outcome-check separation, this denial applies strictly to the
+    retrieval request and MUST NOT be interpreted as proof that the original
+    operation failed or never executed.
+    """
 
 
 class FrameFlags(IntFlag):
@@ -618,6 +665,54 @@ def pack_compact_wire_receipt(
     return wire
 
 
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_uint32(val: Any) -> bool:
+    return _is_strict_int(val) and 0 <= val <= 0xFFFFFFFF
+
+
+def _is_hex64(val: Any) -> bool:
+    return isinstance(val, str) and bool(_HEX64_RE.match(val))
+
+
+def parse_rfc3339_utc_epoch(text: Any) -> int:
+    """Strictly parse RFC 3339 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ) to Unix epoch."""
+    if not isinstance(text, str) or not _RFC3339_UTC_RE.match(text):
+        raise OfflineVerificationError(
+            f"MBX-RECEIPT-v1 schema error: invalid RFC 3339 UTC timestamp {text!r}"
+        )
+    try:
+        dt = datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError as exc:
+        raise OfflineVerificationError(
+            f"MBX-RECEIPT-v1 schema error: out-of-range RFC 3339 UTC timestamp {text!r}"
+        ) from exc
+    return int(dt.timestamp())
+
+
+def validate_request_envelope_schema(envelope: Mapping[str, Any]) -> None:
+    """Validate normative field types, bounds, and digest consistency for a signed request."""
+    if not isinstance(envelope, Mapping):
+        raise ValueError("Request envelope must be a JSON object")
+    if not _is_strict_int(envelope.get("v")) or envelope.get("v") != 1:
+        raise ValueError("Request envelope field 'v' must be integer 1")
+    for field in ("caller_id", "action", "nonce", "sig_b64u"):
+        val = envelope.get(field)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"Request envelope field '{field}' must be a non-empty string")
+        if len(val.encode("utf-8")) > 256:
+            raise ValueError(f"Request envelope field '{field}' exceeds 256-byte UTF-8 bound")
+    params = envelope.get("params")
+    if not isinstance(params, Mapping):
+        raise ValueError("Request envelope field 'params' must be a JSON object")
+    if not _is_uint32(envelope.get("iat")):
+        raise ValueError("Request envelope field 'iat' must be an unsigned 32-bit integer")
+    if not _is_hex64(envelope.get("request_digest")):
+        raise ValueError("Request envelope field 'request_digest' must be 64 lowercase hex characters")
+
+
 def derive_retry_safe(status_code: Any) -> bool:
     """Derive retry_safe strictly from a recognized MBX-RECEIPT-v1 status_code."""
     if (
@@ -629,6 +724,75 @@ def derive_retry_safe(status_code: Any) -> bool:
             f"Unrecognized MBX-RECEIPT-v1 status_code: {status_code!r}"
         )
     return status_code in RETRY_SAFE_STATUSES
+
+
+def pack_revocation_wire_frame(
+    *,
+    target_pubkey_raw: bytes,
+    revocation_epoch: int,
+    issued_at_epoch: int,
+    reason_code: int,
+    master_admin_key: PrincipalKey,
+    flags: int = REVOCATION_FLAG_PERMANENT,
+) -> bytes:
+    """Pack a Master-Admin signed MR1 key-revocation tombstone (45B body + 64B sig = 109B)."""
+    if not isinstance(target_pubkey_raw, (bytes, bytearray)) or len(target_pubkey_raw) != 32:
+        raise ValueError("target_pubkey_raw must be exactly 32 bytes")
+    if not _is_uint32(revocation_epoch) or revocation_epoch < 1:
+        raise ValueError("revocation_epoch must be a positive uint32")
+    if not _is_uint32(issued_at_epoch):
+        raise ValueError("issued_at_epoch must be a uint32")
+    if reason_code not in RECOGNIZED_REVOCATION_REASONS:
+        raise ValueError(f"Unrecognized revocation reason_code: {reason_code!r}")
+    target_hash = hashlib.sha256(bytes(target_pubkey_raw)).digest()
+    body = (
+        REVOCATION_WIRE_MAGIC
+        + struct.pack("!BII", flags & 0xFF, revocation_epoch, issued_at_epoch)
+        + target_hash
+        + struct.pack("!B", reason_code & 0xFF)
+    )
+    assert len(body) == 45
+    assert master_admin_key.private_key is not None
+    sig = master_admin_key.private_key.sign(body)
+    wire = body + sig
+    assert len(wire) == 109 and len(wire) <= MAX_PAYLOAD_BYTES
+    return wire
+
+
+def verify_revocation_wire_frame_offline(
+    wire: bytes,
+    *,
+    pinned_master_admin_pub_b64u: str,
+    min_revocation_epoch: int = 0,
+) -> dict[str, Any]:
+    """Verify an MR1 signed key-revocation tombstone offline."""
+    if not isinstance(wire, (bytes, bytearray)) or len(wire) != 109 or wire[:3] != REVOCATION_WIRE_MAGIC:
+        raise OfflineVerificationError("Invalid or truncated MR1 key-revocation frame")
+    wire_b = bytes(wire)
+    body = wire_b[:45]
+    sig_b64u = b64u_encode(wire_b[45:])
+    if not verify_b64u_signature(pinned_master_admin_pub_b64u, body, sig_b64u):
+        raise OfflineVerificationError("MR1 Master-Admin Ed25519 signature invalid")
+    flags, revocation_epoch, issued_at_epoch = struct.unpack("!BII", body[3:12])
+    target_pubkey_hash = body[12:44].hex()
+    reason_code = body[44]
+    if flags != REVOCATION_FLAG_PERMANENT:
+        raise OfflineVerificationError(f"Unsupported MR1 revocation flags: 0x{flags:02x}")
+    if reason_code not in RECOGNIZED_REVOCATION_REASONS:
+        raise OfflineVerificationError(f"Unrecognized MR1 revocation reason_code: {reason_code}")
+    if revocation_epoch <= min_revocation_epoch:
+        raise OfflineVerificationError(
+            f"Stale MR1 revocation_epoch={revocation_epoch} (must exceed {min_revocation_epoch})"
+        )
+    return {
+        "verified_offline": True,
+        "wire_magic": "MR1",
+        "flags": flags,
+        "revocation_epoch": revocation_epoch,
+        "issued_at_epoch": issued_at_epoch,
+        "target_pubkey_hash": target_pubkey_hash,
+        "reason_code": reason_code,
+    }
 
 
 def verify_compact_wire_receipt_offline(
@@ -649,7 +813,14 @@ def verify_compact_wire_receipt_offline(
     nonce_prefix = body[12:28].hex()
     req_prefix = body[28:44].hex()
     text_len = body[44]
-    result_text = body[45 : 45 + text_len].decode("utf-8", errors="replace")
+    if text_len > 68 or len(body) != 45 + text_len:
+        raise OfflineVerificationError(
+            f"MB1 compact wire length mismatch: result_len={text_len}, body={len(body)}B"
+        )
+    try:
+        result_text = body[45 : 45 + text_len].decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise OfflineVerificationError("MB1 result_text is not valid UTF-8") from exc
 
     if nonce_prefix != nonce_digest(expected_nonce)[:32]:
         raise OfflineVerificationError("Receipt nonce_digest prefix mismatch")
@@ -657,6 +828,8 @@ def verify_compact_wire_receipt_offline(
         raise OfflineVerificationError("Receipt request_digest prefix mismatch")
 
     derived_retry_safe = derive_retry_safe(status_code)
+    if status_code == STATUS_IN_PROGRESS and text_len != 0:
+        raise OfflineVerificationError("MB1 status 4 (IN_PROGRESS) MUST set result_len to 0")
 
     return {
         "verified_offline": True,
@@ -678,13 +851,57 @@ def verify_receipt_offline(
     expected_nonce: str,
     expected_req_digest: str,
 ) -> dict[str, Any]:
+    if not isinstance(receipt, Mapping):
+        raise OfflineVerificationError("MBX-RECEIPT-v1 contract error: receipt must be a JSON object")
     if "unestablished" not in receipt or not isinstance(receipt.get("unestablished"), list):
         raise OfflineVerificationError(
             "MBX-RECEIPT-v1 contract error: field unestablished is required"
         )
     if receipt.get("version") != RECEIPT_SCHEMA_VERSION:
         raise OfflineVerificationError(f"Unsupported receipt version: {receipt.get('version')}")
-    sig_block = receipt.get("signature") or {}
+
+    for field in ("receipt_id", "evaluator", "caller_id", "action", "policy_outcome"):
+        val = receipt.get(field)
+        if not isinstance(val, str) or not val.strip():
+            raise OfflineVerificationError(
+                f"MBX-RECEIPT-v1 schema error: field '{field}' must be a non-empty string"
+            )
+    if not isinstance(receipt.get("result_summary"), str):
+        raise OfflineVerificationError("MBX-RECEIPT-v1 schema error: field 'result_summary' must be a string")
+    if not _is_uint32(receipt.get("execution_seq")):
+        raise OfflineVerificationError("MBX-RECEIPT-v1 schema error: field 'execution_seq' must be uint32")
+    if not _is_uint32(receipt.get("issued_at_epoch")):
+        raise OfflineVerificationError("MBX-RECEIPT-v1 schema error: field 'issued_at_epoch' must be uint32")
+    parsed_issued_epoch = parse_rfc3339_utc_epoch(receipt.get("issued_at"))
+    if parsed_issued_epoch != receipt["issued_at_epoch"]:
+        raise OfflineVerificationError(
+            f"MBX-RECEIPT-v1 cross-field mismatch: issued_at={receipt.get('issued_at')!r} "
+            f"({parsed_issued_epoch}) disagrees with issued_at_epoch={receipt.get('issued_at_epoch')}"
+        )
+    for dig_field in ("nonce_digest", "request_digest", "result_digest"):
+        if not _is_hex64(receipt.get(dig_field)):
+            raise OfflineVerificationError(
+                f"MBX-RECEIPT-v1 schema error: field '{dig_field}' must be 64 lowercase hex characters"
+            )
+    if receipt["result_digest"] != compute_digest(receipt["result_summary"]):
+        raise OfflineVerificationError(
+            "MBX-RECEIPT-v1 cross-field mismatch: result_digest does not match SHA-256(result_summary)"
+        )
+
+    unest = receipt["unestablished"]
+    if len(unest) != len(set(unest)):
+        raise OfflineVerificationError("MBX-RECEIPT-v1 schema error: duplicate token in unestablished")
+    for token in unest:
+        if not isinstance(token, str) or token not in UNESTABLISHED_VOCABULARY_SET:
+            raise OfflineVerificationError(
+                f"MBX-RECEIPT-v1 schema error: unrecognized unestablished token {token!r}"
+            )
+
+    sig_block = receipt.get("signature")
+    if not isinstance(sig_block, Mapping) or sig_block.get("alg") != "Ed25519":
+        raise OfflineVerificationError("MBX-RECEIPT-v1 schema error: signature.alg must be 'Ed25519'")
+    if not isinstance(sig_block.get("key_id"), str) or not sig_block["key_id"].strip():
+        raise OfflineVerificationError("MBX-RECEIPT-v1 schema error: signature.key_id must be non-empty")
     sig_b64u = str(sig_block.get("sig_b64u") or "")
     unsigned = {k: v for k, v in receipt.items() if k != "signature"}
     if not verify_b64u_signature(pinned_watchtower_pub_b64u, unsigned, sig_b64u):
@@ -703,6 +920,18 @@ def verify_receipt_offline(
                 f"MBX-RECEIPT-v1 semantic mismatch: retry_safe={carried_retry_safe!r} "
                 f"disagrees with status_code={status_code}"
             )
+    unest_set = set(unest)
+    if status_code == STATUS_EXECUTED_ONCE and unest_set:
+        raise OfflineVerificationError(
+            "MBX-RECEIPT-v1 semantic mismatch: status_code=1 (EXECUTED_ONCE) requires empty unestablished list"
+        )
+    req_tokens = REQUIRED_UNESTABLISHED_BY_STATUS.get(status_code, frozenset())
+    missing_tokens = req_tokens - unest_set
+    if missing_tokens:
+        raise OfflineVerificationError(
+            f"MBX-RECEIPT-v1 semantic mismatch: status_code={status_code} missing required "
+            f"unestablished tokens {sorted(missing_tokens)}"
+        )
 
     return {
         "verified_offline": True,
@@ -710,10 +939,11 @@ def verify_receipt_offline(
         "receipt_id": receipt["receipt_id"],
         "execution_seq": receipt["execution_seq"],
         "issued_at": receipt["issued_at"],
+        "issued_at_epoch": receipt["issued_at_epoch"],
         "policy_outcome": receipt["policy_outcome"],
         "result_summary": receipt["result_summary"],
         "status_code": status_code,
-        "unestablished": list(receipt["unestablished"]),
+        "unestablished": list(unest),
         "retry_safe": derived_retry_safe,
     }
 
@@ -739,6 +969,9 @@ class IdempotentLoRaMailboxBridge:
         handler: Callable[[str, dict[str, Any]], str],
         reconcile_fn: Callable[[str, dict[str, Any]], str | None] | None = None,
         owner_liveness_fn: Callable[[Mapping[str, Any]], str] | None = None,
+        execution_auth_fn: Callable[[dict[str, Any]], bool] | None = None,
+        retrieval_auth_fn: Callable[[dict[str, Any]], bool] | None = None,
+        master_admin_pub_b64u: str | None = None,
     ) -> None:
         self.ledger_dir = Path(ledger_dir)
         self.ledger_dir.mkdir(parents=True, exist_ok=True)
@@ -747,7 +980,51 @@ class IdempotentLoRaMailboxBridge:
         self.handler = handler
         self.reconcile_fn = reconcile_fn
         self.owner_liveness_fn = owner_liveness_fn
+        self.execution_auth_fn = execution_auth_fn
+        self.retrieval_auth_fn = retrieval_auth_fn
+        self.master_admin_pub_b64u = master_admin_pub_b64u
         self.side_effect_count = 0
+        self.revocation_epoch = 0
+        self.revoked_pubkey_hashes: set[str] = set()
+        self._load_revocations()
+
+    def _revocations_path(self) -> Path:
+        return self.ledger_dir / "revocations.json"
+
+    def _load_revocations(self) -> None:
+        path = self._revocations_path()
+        if not path.exists():
+            return
+        raw = path.read_text(encoding="utf-8")
+        data = loads_strict_json(raw)
+        if not isinstance(data, dict):
+            raise LedgerCorruptionError("Corrupt revocations.json ledger")
+        self.revocation_epoch = int(data.get("revocation_epoch") or 0)
+        self.revoked_pubkey_hashes = {str(h) for h in (data.get("revoked_pubkey_hashes") or [])}
+
+    def apply_revocation_frame(self, wire: bytes) -> dict[str, Any]:
+        """Verify and durably apply a Master-Admin signed MR1 revocation tombstone."""
+        if not self.master_admin_pub_b64u:
+            raise PermissionError("No pinned Master-Admin public key configured for MR1 revocations")
+        verified = verify_revocation_wire_frame_offline(
+            wire,
+            pinned_master_admin_pub_b64u=self.master_admin_pub_b64u,
+            min_revocation_epoch=self.revocation_epoch,
+        )
+        self.revocation_epoch = int(verified["revocation_epoch"])
+        self.revoked_pubkey_hashes.add(str(verified["target_pubkey_hash"]))
+        self._atomic_write_json(
+            self._revocations_path(),
+            {
+                "revocation_epoch": self.revocation_epoch,
+                "revoked_pubkey_hashes": sorted(self.revoked_pubkey_hashes),
+            },
+        )
+        return verified
+
+    def _caller_pubkey_hash(self, caller_id: str) -> str:
+        raw = b64u_decode(self.enrolled_callers[caller_id])
+        return hashlib.sha256(raw).hexdigest()
 
     def _sign_and_pack_outcome(
         self,
@@ -817,14 +1094,52 @@ class IdempotentLoRaMailboxBridge:
 
     @classmethod
     def _atomic_write_json(cls, target: Path, payload: dict[str, Any]) -> None:
-        tmp_path = target.with_name(f"{target.name}.{os.getpid()}.tmp")
-        with tmp_path.open("w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2)
-            fh.write("\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, target)
-        cls._fsync_directory(target.parent)
+        tmp_path = target.with_name(
+            f".{target.name}.{os.getpid()}.{threading.get_ident()}.{time.monotonic_ns()}.tmp"
+        )
+        try:
+            with tmp_path.open("w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, target)
+            cls._fsync_directory(target.parent)
+        except BaseException:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    @classmethod
+    def _atomic_publish_claim(cls, target: Path, payload: dict[str, Any]) -> bool:
+        """Atomically create a complete, fsynced IN_FLIGHT claim via os.link().
+
+        Returns True if this worker won exclusive claim creation, or False if
+        another worker already created target (eliminating 0-byte visibility and
+        unhandled FileExistsError TOCTOU races).
+        """
+        tmp_path = target.with_name(
+            f".{target.name}.{os.getpid()}.{threading.get_ident()}.{time.monotonic_ns()}.claim.tmp"
+        )
+        try:
+            with tmp_path.open("w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            try:
+                os.link(tmp_path, target)
+            except FileExistsError:
+                return False
+            cls._fsync_directory(target.parent)
+            return True
+        finally:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _frame(
         self,
@@ -873,11 +1188,11 @@ class IdempotentLoRaMailboxBridge:
             reconciled = None
         if reconciled is not None:
             return (
-                "COMPLETED",
+                "RECONCILED_CONFIRMED",
                 POLICY_RECONCILED_AFTER_RESTART,
-                STATUS_EXECUTED_ONCE,
+                STATUS_RECONCILED_CONFIRMED,
                 reconciled,
-                [],
+                [UNESTABLISHED_EXECUTION_CARDINALITY],
             )
         return (
             "EFFECT_UNCONFIRMED",
@@ -885,6 +1200,158 @@ class IdempotentLoRaMailboxBridge:
             STATUS_EFFECT_UNCONFIRMED,
             RESULT_TEXT_EFFECT_UNCONFIRMED,
             [UNESTABLISHED_RECONCILIATION, UNESTABLISHED_DEVICE_STATE],
+        )
+
+    def _inspect_existing_record(
+        self,
+        *,
+        rec_path: Path,
+        envelope: dict[str, Any],
+        caller_id: str,
+        action: str,
+        params: dict[str, Any],
+        n_digest: str,
+        calc_req_digest: str,
+        src_addr: InterMeshAddress,
+        dst_addr: InterMeshAddress,
+        seq_id: int,
+    ) -> BridgeProcessResult:
+        if not rec_path.is_file():
+            raise LedgerCorruptionError(
+                f"MBX-RECEIPT-v1 ledger error: {rec_path.name} is not a regular file; blocking invocation"
+            )
+        try:
+            raw_text = rec_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise LedgerCorruptionError(
+                f"MBX-RECEIPT-v1 ledger error: unreadable record {rec_path.name}; blocking invocation"
+            ) from exc
+        if not raw_text.strip():
+            raise LedgerCorruptionError(
+                f"MBX-RECEIPT-v1 ledger error: empty record {rec_path.name}; blocking invocation"
+            )
+        try:
+            stored = loads_strict_json(raw_text)
+        except (json.JSONDecodeError, OfflineVerificationError) as exc:
+            raise LedgerCorruptionError(
+                f"MBX-RECEIPT-v1 ledger error: truncated or malformed record {rec_path.name}; blocking invocation"
+            ) from exc
+        if not isinstance(stored, dict):
+            raise LedgerCorruptionError(
+                f"MBX-RECEIPT-v1 ledger error: non-object record {rec_path.name}; blocking invocation"
+            )
+        if stored.get("request_digest") != calc_req_digest:
+            stored_rd = str(stored.get("request_digest") or "")
+            raise NonceConflictError(
+                f"NONCE_CONFLICT: nonce_digest={n_digest[:16]} reused with mutated payload "
+                f"(expected {stored_rd[:16]}, got {calc_req_digest[:16]})"
+            )
+        # Retrieval authorization is evaluated independently of new-execution authorization.
+        # A denial here applies strictly to retrieval and never implies non-execution.
+        if self.retrieval_auth_fn is not None and not self.retrieval_auth_fn(envelope):
+            raise RetrievalAuthorizationError(
+                "Outcome-receipt retrieval denied; original operation status remains unresolved "
+                "(do not infer non-execution or mint a new nonce)"
+            )
+
+        state = str(stored.get("state") or "COMPLETED")
+        if state in TERMINAL_LEDGER_STATES:
+            if "receipt" not in stored or "compact_wire_hex" not in stored:
+                raise OfflineVerificationError(
+                    "MBX-RECEIPT-v1 contract error: receipt_retained but the record could not be read back"
+                )
+            frame = self._frame(
+                bytes.fromhex(stored["compact_wire_hex"]),
+                src_addr=src_addr,
+                dst_addr=dst_addr,
+                seq_id=seq_id,
+            )
+            return BridgeProcessResult(
+                receipt=stored["receipt"],
+                compact_wire_frame=frame,
+                replayed_from_ledger=True,
+                side_effect_count=self.side_effect_count,
+                ledger_state=state,
+            )
+
+        if state != "IN_FLIGHT":
+            raise OfflineVerificationError(
+                f"MBX-RECEIPT-v1 contract error: unrecognized ledger state {state}"
+            )
+
+        claimed_seq = int(stored.get("execution_seq") or 0)
+        claimed_epoch = int(stored.get("claimed_at_epoch") or int(time.time()))
+        owner = stored.get("owner") if isinstance(stored.get("owner"), dict) else {}
+        verdict = self._liveness_verdict(owner)
+
+        if verdict == LIVENESS_LIVE:
+            signed_receipt, wire_payload = self._sign_and_pack_outcome(
+                n_digest=n_digest,
+                calc_req_digest=calc_req_digest,
+                caller_id=caller_id,
+                action=action,
+                exec_seq=claimed_seq,
+                issued_epoch=claimed_epoch,
+                policy_outcome=POLICY_IN_PROGRESS,
+                status_code=STATUS_IN_PROGRESS,
+                result_text=RESULT_TEXT_IN_PROGRESS,
+                unestablished=[UNESTABLISHED_OUTCOME, UNESTABLISHED_DEVICE_STATE],
+            )
+            # Status 4 is non-terminal and is never written to the ledger.
+            frame = self._frame(wire_payload, src_addr=src_addr, dst_addr=dst_addr, seq_id=seq_id)
+            return BridgeProcessResult(
+                receipt=signed_receipt,
+                compact_wire_frame=frame,
+                replayed_from_ledger=False,
+                side_effect_count=self.side_effect_count,
+                ledger_state="IN_FLIGHT",
+                liveness_verdict=verdict,
+            )
+
+        if verdict == LIVENESS_UNDETERMINED:
+            final_state = "OWNER_LIVENESS_UNDETERMINED"
+            policy_outcome = POLICY_OWNER_LIVENESS_UNDETERMINED
+            status_code = STATUS_OWNER_LIVENESS_UNDETERMINED
+            result_text = RESULT_TEXT_OWNER_LIVENESS_UNDETERMINED
+            unestablished = [UNESTABLISHED_OWNER_LIVENESS]
+        else:
+            final_state, policy_outcome, status_code, result_text, unestablished = self._dead_owner_outcome(
+                action, params
+            )
+
+        signed_receipt, wire_payload = self._sign_and_pack_outcome(
+            n_digest=n_digest,
+            calc_req_digest=calc_req_digest,
+            caller_id=caller_id,
+            action=action,
+            exec_seq=claimed_seq,
+            issued_epoch=claimed_epoch,
+            policy_outcome=policy_outcome,
+            status_code=status_code,
+            result_text=result_text,
+            unestablished=unestablished,
+        )
+        self._atomic_write_json(
+            rec_path,
+            {
+                "state": final_state,
+                "nonce_digest": n_digest,
+                "request_digest": calc_req_digest,
+                "execution_seq": claimed_seq,
+                "claimed_at_epoch": claimed_epoch,
+                "owner": owner,
+                "receipt": signed_receipt,
+                "compact_wire_hex": wire_payload.hex(),
+            },
+        )
+        frame = self._frame(wire_payload, src_addr=src_addr, dst_addr=dst_addr, seq_id=seq_id)
+        return BridgeProcessResult(
+            receipt=signed_receipt,
+            compact_wire_frame=frame,
+            replayed_from_ledger=True,
+            side_effect_count=self.side_effect_count,
+            ledger_state=final_state,
+            liveness_verdict=verdict,
         )
 
     def process_request(
@@ -896,11 +1363,12 @@ class IdempotentLoRaMailboxBridge:
         seq_id: int = 1,
         claim_and_die: bool = False,
     ) -> BridgeProcessResult:
-        caller_id = str(envelope.get("caller_id") or "")
-        action = str(envelope.get("action") or "")
-        params = dict(envelope.get("params") or {})
-        nonce = str(envelope.get("nonce") or "")
-        sig_b64u = str(envelope.get("sig_b64u") or "")
+        validate_request_envelope_schema(envelope)
+        caller_id = str(envelope["caller_id"])
+        action = str(envelope["action"])
+        params = dict(envelope["params"])
+        nonce = str(envelope["nonce"])
+        sig_b64u = str(envelope["sig_b64u"])
 
         if caller_id not in self.enrolled_callers:
             raise PermissionError(f"Unenrolled caller: {caller_id}")
@@ -915,140 +1383,32 @@ class IdempotentLoRaMailboxBridge:
         n_digest = nonce_digest(nonce)
         rec_path = self.ledger_dir / f"{n_digest}.json"
 
-        # 1. Existing durable claim check (COMPLETED, IN_FLIGHT, or OUTCOME_UNKNOWN)
+        # 1. Existing durable claim check (terminal or IN_FLIGHT).
         # Empty, truncated, corrupt, or unreadable records MUST fail closed and block handler().
         if rec_path.exists():
-            if not rec_path.is_file():
-                raise LedgerCorruptionError(
-                    f"MBX-RECEIPT-v1 ledger error: {rec_path.name} is not a regular file; blocking invocation"
-                )
-            try:
-                raw_text = rec_path.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
-                raise LedgerCorruptionError(
-                    f"MBX-RECEIPT-v1 ledger error: unreadable record {rec_path.name}; blocking invocation"
-                ) from exc
-            if not raw_text.strip():
-                raise LedgerCorruptionError(
-                    f"MBX-RECEIPT-v1 ledger error: empty record {rec_path.name}; blocking invocation"
-                )
-            try:
-                stored = loads_strict_json(raw_text)
-            except (json.JSONDecodeError, OfflineVerificationError) as exc:
-                raise LedgerCorruptionError(
-                    f"MBX-RECEIPT-v1 ledger error: truncated or malformed record {rec_path.name}; blocking invocation"
-                ) from exc
-            if not isinstance(stored, dict):
-                raise LedgerCorruptionError(
-                    f"MBX-RECEIPT-v1 ledger error: non-object record {rec_path.name}; blocking invocation"
-                )
-            if stored.get("request_digest") != calc_req_digest:
-                stored_rd = str(stored.get("request_digest") or "")
-                raise NonceConflictError(
-                    f"NONCE_CONFLICT: nonce_digest={n_digest[:16]} reused with mutated payload "
-                    f"(expected {stored_rd[:16]}, got {calc_req_digest[:16]})"
-                )
-            state = str(stored.get("state") or "COMPLETED")
-            if state in TERMINAL_LEDGER_STATES:
-                if "receipt" not in stored or "compact_wire_hex" not in stored:
-                    raise OfflineVerificationError(
-                        "MBX-RECEIPT-v1 contract error: receipt_retained but the record could not be read back"
-                    )
-                frame = self._frame(
-                    bytes.fromhex(stored["compact_wire_hex"]),
-                    src_addr=src_addr,
-                    dst_addr=dst_addr,
-                    seq_id=seq_id,
-                )
-                return BridgeProcessResult(
-                    receipt=stored["receipt"],
-                    compact_wire_frame=frame,
-                    replayed_from_ledger=True,
-                    side_effect_count=self.side_effect_count,
-                    ledger_state=state,
-                )
-
-            if state != "IN_FLIGHT":
-                raise OfflineVerificationError(
-                    f"MBX-RECEIPT-v1 contract error: unrecognized ledger state {state}"
-                )
-
-            claimed_seq = int(stored.get("execution_seq") or 0)
-            claimed_epoch = int(stored.get("claimed_at_epoch") or int(time.time()))
-            owner = stored.get("owner") if isinstance(stored.get("owner"), dict) else {}
-            verdict = self._liveness_verdict(owner)
-
-            if verdict == LIVENESS_LIVE:
-                signed_receipt, wire_payload = self._sign_and_pack_outcome(
-                    n_digest=n_digest,
-                    calc_req_digest=calc_req_digest,
-                    caller_id=caller_id,
-                    action=action,
-                    exec_seq=claimed_seq,
-                    issued_epoch=claimed_epoch,
-                    policy_outcome=POLICY_IN_PROGRESS,
-                    status_code=STATUS_IN_PROGRESS,
-                    result_text=RESULT_TEXT_IN_PROGRESS,
-                    unestablished=[UNESTABLISHED_OUTCOME, UNESTABLISHED_DEVICE_STATE],
-                )
-                # Status 4 is non-terminal and is never written to the ledger.
-                frame = self._frame(wire_payload, src_addr=src_addr, dst_addr=dst_addr, seq_id=seq_id)
-                return BridgeProcessResult(
-                    receipt=signed_receipt,
-                    compact_wire_frame=frame,
-                    replayed_from_ledger=False,
-                    side_effect_count=self.side_effect_count,
-                    ledger_state="IN_FLIGHT",
-                    liveness_verdict=verdict,
-                )
-
-            if verdict == LIVENESS_UNDETERMINED:
-                final_state = "OWNER_LIVENESS_UNDETERMINED"
-                policy_outcome = POLICY_OWNER_LIVENESS_UNDETERMINED
-                status_code = STATUS_OWNER_LIVENESS_UNDETERMINED
-                result_text = RESULT_TEXT_OWNER_LIVENESS_UNDETERMINED
-                unestablished = [UNESTABLISHED_OWNER_LIVENESS]
-            else:
-                final_state, policy_outcome, status_code, result_text, unestablished = self._dead_owner_outcome(
-                    action, params
-                )
-
-            signed_receipt, wire_payload = self._sign_and_pack_outcome(
-                n_digest=n_digest,
-                calc_req_digest=calc_req_digest,
+            return self._inspect_existing_record(
+                rec_path=rec_path,
+                envelope=envelope,
                 caller_id=caller_id,
                 action=action,
-                exec_seq=claimed_seq,
-                issued_epoch=claimed_epoch,
-                policy_outcome=policy_outcome,
-                status_code=status_code,
-                result_text=result_text,
-                unestablished=unestablished,
-            )
-            self._atomic_write_json(
-                rec_path,
-                {
-                    "state": final_state,
-                    "nonce_digest": n_digest,
-                    "request_digest": calc_req_digest,
-                    "execution_seq": claimed_seq,
-                    "claimed_at_epoch": claimed_epoch,
-                    "owner": owner,
-                    "receipt": signed_receipt,
-                    "compact_wire_hex": wire_payload.hex(),
-                },
-            )
-            frame = self._frame(wire_payload, src_addr=src_addr, dst_addr=dst_addr, seq_id=seq_id)
-            return BridgeProcessResult(
-                receipt=signed_receipt,
-                compact_wire_frame=frame,
-                replayed_from_ledger=True,
-                side_effect_count=self.side_effect_count,
-                ledger_state=final_state,
-                liveness_verdict=verdict,
+                params=params,
+                n_digest=n_digest,
+                calc_req_digest=calc_req_digest,
+                src_addr=src_addr,
+                dst_addr=dst_addr,
+                seq_id=seq_id,
             )
 
-        # 2. PHASE 1 — Durable Pre-Execution Claim (O_CREAT | O_EXCL + file fsync + dir fsync BEFORE handler)
+        # New-execution gate: revoked keys and execution-policy denials fail closed BEFORE claim.
+        if self._caller_pubkey_hash(caller_id) in self.revoked_pubkey_hashes:
+            raise ExecutionAuthorizationError(f"Caller key revoked by MR1 tombstone: {caller_id}")
+        if self.execution_auth_fn is not None and not self.execution_auth_fn(envelope):
+            raise ExecutionAuthorizationError(
+                f"Execution authorization denied pre-invocation for caller={caller_id} action={action}"
+            )
+
+        # 2. PHASE 1 — Atomic Durable Pre-Execution Claim (temp+fsync -> os.link -> dir fsync BEFORE handler).
+        # Eliminates 0-byte visibility and unhandled FileExistsError TOCTOU races.
         claimed_epoch = int(time.time())
         planned_seq = self.side_effect_count + 1
         owner = current_owner_identity(claimed_epoch)
@@ -1062,13 +1422,20 @@ class IdempotentLoRaMailboxBridge:
             "claimed_at_epoch": claimed_epoch,
             "owner": owner,
         }
-        fd = os.open(rec_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(in_flight_record, fh, indent=2)
-            fh.write("\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        self._fsync_directory(self.ledger_dir)
+        won_claim = self._atomic_publish_claim(rec_path, in_flight_record)
+        if not won_claim:
+            return self._inspect_existing_record(
+                rec_path=rec_path,
+                envelope=envelope,
+                caller_id=caller_id,
+                action=action,
+                params=params,
+                n_digest=n_digest,
+                calc_req_digest=calc_req_digest,
+                src_addr=src_addr,
+                dst_addr=dst_addr,
+                seq_id=seq_id,
+            )
 
         if claim_and_die:
             os._exit(CLAIM_AND_DIE_EXIT_CODE)

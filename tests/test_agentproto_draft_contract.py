@@ -30,10 +30,13 @@ TOKENS = (
     "OUTCOME_UNKNOWN",
     "EFFECT_UNCONFIRMED",
     "OWNER_LIVENESS_UNDETERMINED",
+    "RECONCILED_CONFIRMED",
+    "execution_cardinality",
     "execution_indeterminate",
     "effect_unconfirmed",
     "retry_safe",
     "unestablished",
+    "MR1",
 )
 
 
