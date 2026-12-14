@@ -1103,7 +1103,15 @@ class IdempotentLoRaMailboxBridge:
                 fh.write("\n")
                 fh.flush()
                 os.fsync(fh.fileno())
-            os.replace(tmp_path, target)
+            max_attempts = 20 if os.name == "nt" else 1
+            for attempt in range(max_attempts):
+                try:
+                    os.replace(tmp_path, target)
+                    break
+                except PermissionError:
+                    if os.name != "nt" or attempt + 1 >= max_attempts:
+                        raise
+                    time.sleep(0.005)
             cls._fsync_directory(target.parent)
         except BaseException:
             try:
@@ -1220,12 +1228,23 @@ class IdempotentLoRaMailboxBridge:
             raise LedgerCorruptionError(
                 f"MBX-RECEIPT-v1 ledger error: {rec_path.name} is not a regular file; blocking invocation"
             )
-        try:
-            raw_text = rec_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            raise LedgerCorruptionError(
-                f"MBX-RECEIPT-v1 ledger error: unreadable record {rec_path.name}; blocking invocation"
-            ) from exc
+        raw_text = ""
+        read_attempts = 10 if os.name == "nt" else 1
+        for attempt in range(read_attempts):
+            try:
+                raw_text = rec_path.read_text(encoding="utf-8")
+                break
+            except PermissionError as exc:
+                if os.name == "nt" and attempt + 1 < read_attempts:
+                    time.sleep(0.005)
+                    continue
+                raise LedgerCorruptionError(
+                    f"MBX-RECEIPT-v1 ledger error: unreadable record {rec_path.name}; blocking invocation"
+                ) from exc
+            except (OSError, UnicodeDecodeError) as exc:
+                raise LedgerCorruptionError(
+                    f"MBX-RECEIPT-v1 ledger error: unreadable record {rec_path.name}; blocking invocation"
+                ) from exc
         if not raw_text.strip():
             raise LedgerCorruptionError(
                 f"MBX-RECEIPT-v1 ledger error: empty record {rec_path.name}; blocking invocation"

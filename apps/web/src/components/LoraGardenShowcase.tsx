@@ -148,9 +148,9 @@ const pill: CSSProperties = {
 }
 
 const IETF_DATATRACKER_URL =
-  "https://datatracker.ietf.org/doc/draft-kintzele-agentproto-lora-idempotent-mailbox/"
+  "https://datatracker.ietf.org/doc/draft-kintzele-agentproto-lora-idempotent-mailbox/01/"
 const IETF_HTML_URL =
-  "https://datatracker.ietf.org/doc/html/draft-kintzele-agentproto-lora-idempotent-mailbox"
+  "https://datatracker.ietf.org/doc/html/draft-kintzele-agentproto-lora-idempotent-mailbox-01"
 const GITHUB_URL = "https://github.com/jdieselny/aix-core"
 
 export function LoraGardenShowcase() {
@@ -184,7 +184,7 @@ export function LoraGardenShowcase() {
                 <span style={pill}>&lt;= 189 B Signed MB1 Receipt</span>
                 <span style={pill}>12.75 ms Local Turnaround</span>
                 <span style={pill}>RFC 8785 JCS + Ed25519</span>
-                <span style={pill}>IETF -00 Live (2026-12-10)</span>
+                <span style={pill}>IETF -01 Live (2026-12-13)</span>
               </div>
             </header>
 
@@ -202,8 +202,8 @@ export function LoraGardenShowcase() {
                 <p style={stepNum}>02 · Sovereign A:iG Gateway</p>
                 <h3 style={stepHeading}>Claim Durably Before Acting</h3>
                 <p style={stepCopy}>
-                  The edge gateway verifies the Ed25519 signature over canonical JSON and writes an atomic{" "}
-                  <code>IN_FLIGHT</code> claim (<code>O_CREAT|O_EXCL</code> + <code>fsync</code>) before touching a
+                  The edge gateway verifies the Ed25519 signature over canonical JSON and publishes an atomic{" "}
+                  <code>IN_FLIGHT</code> claim (<code>link(2)</code> + <code>fsync</code>) before touching a
                   relay or reading sensors.
                 </p>
               </article>
@@ -212,8 +212,9 @@ export function LoraGardenShowcase() {
                 <p style={stepNum}>03 · Signed MB1 Receipt</p>
                 <h3 style={stepHeading}>Safe Retries Under 200 Bytes</h3>
                 <p style={stepCopy}>
-                  Returns a 173-byte signed <code>MB1</code> receipt with one of 6 deterministic statuses. If your
-                  return packet collides on air, retrying returns the cached receipt—never a duplicate actuation.
+                  Returns a 173-byte signed <code>MB1</code> receipt with one of 7 deterministic statuses (plus
+                  125-byte <code>MR1</code> key revocation). If your return packet collides on air, retrying returns
+                  the cached receipt—never a duplicate actuation.
                 </p>
               </article>
             </div>
@@ -233,7 +234,7 @@ export function LoraGardenShowcase() {
                 target="_blank"
                 rel="noopener noreferrer"
               >
-                Read IETF Draft (-00)
+                Read IETF Draft (-01)
               </a>
               <a
                 className="aix-lora-btn-ghost"
